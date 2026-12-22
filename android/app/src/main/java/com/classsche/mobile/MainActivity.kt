@@ -48,6 +48,8 @@ import android.webkit.WebViewClient
 import android.widget.GridLayout
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.lifecycle.Lifecycle
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -515,6 +517,25 @@ class MainActivity : AppCompatActivity() {
     triggerScoreSyncOnAppOpenIfNeeded()
     triggerAutoUpdateCheckIfNeeded()
     triggerAutoResourceUpdateCheckIfNeeded()
+    binding.root.post { showScoreEvaluationGuideIfNeeded() }
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    if (hasFocus) showScoreEvaluationGuideIfNeeded()
+  }
+
+  private fun showScoreEvaluationGuideIfNeeded() {
+    if (isFinishing || isDestroyed || !hasWindowFocus() || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+    if (currentWebScreen == WebScreen.LOGIN || isAutoUpdating || cacheCaptureInProgress || loginSubmitted) return
+    val count = ScoreEvaluationGuide.consume(this)
+    if (count == 0) return
+    MaterialAlertDialogBuilder(this)
+      .setTitle("课程评教提醒")
+      .setMessage("有 $count 门课的成绩显示“请评教”。现在去评教吗？")
+      .setNegativeButton("暂不前往", null)
+      .setPositiveButton("去评教") { _, _ -> openCampusTool("evaluation") }
+      .show()
   }
 
   private fun triggerAutoUpdateCheckIfNeeded() {
@@ -562,6 +583,7 @@ class MainActivity : AppCompatActivity() {
           WebScreen.LEVEL_EXAM -> loadLevelExamPageWithLatestData()
           else -> Unit
         }
+        if (result.scoreSynced) showScoreEvaluationGuideIfNeeded()
       }
     }
     // runSync records a startup attempt before returning; base the next alarm on that time.
@@ -809,7 +831,7 @@ class MainActivity : AppCompatActivity() {
             }
             "timetable" -> {
               if (!authLoginRequested) {
-                updateStatus("已有教务会话，请点击“提交登录”后更新课表")
+                updateStatus("请点击“提交登录”更新课表")
                 return@evaluateJavascript
               }
               pendingTimetableCaptcha = false
@@ -850,12 +872,12 @@ class MainActivity : AppCompatActivity() {
     authPageLoading = true
     updateLoginActionState()
     updateStatus(if (uri.host == "ehall2.njust.edu.cn") {
-      "已到达智慧理工服务门户，正在复用登录状态进入教务系统…"
+      "正在进入教务系统…"
     } else {
       "已到达教务主页，正在加载课表…"
     })
     val target = Uri.parse(step.targetUrl)
-    appendDebugLog("AUTH_FLOW", "INFO", "继续登录：${uri.host}${uri.path} → ${target.host}${target.path}，沿用现有 Cookie")
+    appendDebugLog("AUTH_FLOW", "INFO", "继续登录：${uri.host}${uri.path} → ${target.host}${target.path}")
     view.loadUrl(step.targetUrl)
     return true
   }
@@ -1228,7 +1250,7 @@ class MainActivity : AppCompatActivity() {
 
     setTimetableRefreshInProgress(true)
     showRefreshResult = showStartToast
-    updateStatus("正在复用登录状态获取课表，会话失效时才重新登录…")
+    updateStatus("正在获取课表…")
     if (showStartToast) Toast.makeText(this, "正在后台更新数据…", Toast.LENGTH_SHORT).show()
     val desiredSemester = TimetableSemesterStore.readSelectedSemester(this)
     timetableRefreshExecutor.execute {
@@ -2795,6 +2817,9 @@ class MainActivity : AppCompatActivity() {
   }
 
   private fun applyWebScreen(screen: WebScreen) {
+    if (currentWebScreen == WebScreen.LOGIN && screen != WebScreen.LOGIN) {
+      binding.root.post { showScoreEvaluationGuideIfNeeded() }
+    }
     currentWebScreen = screen
     dismissKeyboard()
     clearInputFocus()
@@ -5085,6 +5110,7 @@ class MainActivity : AppCompatActivity() {
           authTimetableCaptureShouldShowCache = true
           refreshGeneratedCacheAfterStartup()
         }
+        if (scoreSyncResult.isSuccess) binding.root.post { showScoreEvaluationGuideIfNeeded() }
       }
     } catch (error: Throwable) {
       Log.e("ClassSche", "Failed to handle captured timetable html", error)
@@ -5199,25 +5225,8 @@ class MainActivity : AppCompatActivity() {
     return exams.size
   }
 
-  private fun syncScoreCacheFromSession(sessionCookies: Map<String, String>? = null): Int {
-    appendDebugLog("SCORE", "START", "开始同步成绩缓存")
-    val previousScores = readScoreArrayFromFile(File(filesDir, SCORE_JSON_FILE))
-    val scores = fetchScoreRecords(sessionCookies)
-    File(filesDir, SCORE_JSON_FILE).writeText(scores.toString(), Charsets.UTF_8)
-    val updatedItems = detectUpdatedScoreItems(previousScores, scores)
-    val hasNewUpdates = previousScores.length() > 0 && updatedItems.isNotEmpty()
-    val pendingItems = persistScoreUpdateMeta(hasNewUpdates, updatedItems)
-    if (hasNewUpdates) {
-      appendDebugLog("SCORE_UPDATE", "SUCCESS", "检测到 ${updatedItems.size} 条成绩更新")
-      showScoreUpdateNotification(updatedItems)
-    } else if (pendingItems.isNotEmpty()) {
-      appendDebugLog("SCORE_UPDATE", "INFO", "本次没有新增成绩变动，保留 ${pendingItems.size} 条未读更新")
-    } else {
-      appendDebugLog("SCORE_UPDATE", "INFO", "本次未检测到新的成绩变动")
-    }
-    appendDebugLog("SCORE", "SUCCESS", "成绩缓存写入完成，共 ${scores.length()} 条")
-    return scores.length()
-  }
+  private fun syncScoreCacheFromSession(sessionCookies: Map<String, String>? = null): Int =
+    HeadlessScoreSyncManager.syncScores(this) { fetchScoreRecords(sessionCookies) }.first
 
   private fun syncLevelExamCacheFromSession(sessionCookies: Map<String, String>? = null): Int {
     appendDebugLog("LEVEL_EXAM", "START", "开始同步等级考试缓存")
@@ -5225,32 +5234,6 @@ class MainActivity : AppCompatActivity() {
     File(filesDir, LEVEL_EXAM_JSON_FILE).writeText(records.toString(), Charsets.UTF_8)
     appendDebugLog("LEVEL_EXAM", "SUCCESS", "等级考试缓存写入完成，共 ${records.length()} 条")
     return records.length()
-  }
-
-  private fun readScoreArrayFromFile(file: File): JSONArray {
-    if (!file.exists() || file.length() <= 0L) return JSONArray()
-    return runCatching { JSONArray(file.readText(Charsets.UTF_8)) }.getOrElse { JSONArray() }
-  }
-
-  private fun detectUpdatedScoreItems(previousScores: JSONArray, latestScores: JSONArray): List<JSONObject> {
-    if (previousScores.length() <= 0 || latestScores.length() <= 0) return emptyList()
-    val previousFingerprints = buildSet {
-      for (index in 0 until previousScores.length()) {
-        val item = previousScores.optJSONObject(index) ?: continue
-        add(scoreFingerprint(item))
-      }
-    }
-    val updates = mutableListOf<JSONObject>()
-    val seen = mutableSetOf<String>()
-    for (index in 0 until latestScores.length()) {
-      val item = latestScores.optJSONObject(index) ?: continue
-      val fingerprint = scoreFingerprint(item)
-      if (fingerprint in previousFingerprints || !seen.add(fingerprint)) {
-        continue
-      }
-      updates += buildScoreUpdateItem(item)
-    }
-    return updates
   }
 
   private fun scoreFingerprint(item: JSONObject): String {

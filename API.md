@@ -42,7 +42,7 @@
 - `evaluation.submit`：`{id}` → 原生课程/评级确认 → `{items:[{title,state,message,url}],stopped,notices}`。`state` 为 `success/skipped/uncertain/failed/stopped`；确认后消费预览，按课程串行提交并重新验证列表状态。
 - `CampusCallbacks.progress(id, json)` 更新 `stage,done,total,title,items`；`CampusBridge.cancelEvaluation()` 停止后续操作，正在返回的请求仍需核实。
 
-提交使用新读取的表单 action、隐藏参数和编码，保留重复字段，过滤 disabled 控件；只向教务评教路径 POST。原生全局锁避免跨页面并发。结果未知记录在发请求前同步落盘，下一次扫描不得重复发送；GET/HTTP 200/保存文字不替代校方完成标记。批次另有脚本确认按钮时提示学校网页核对；没有当前开放批次的真实 POST 验证。
+提交使用新读取的原站表单、隐藏参数和编码，由原生全局锁串行处理。首轮结束后重新读取完整评教列表，在当前预览范围内，仅对校方明确仍标为未评的课程补交一轮。发请求前记录待核实，确认校方标记完成后清除。结果在两轮处理结束后汇总。批次另有确认按钮时提示在学校网页核对。评教回归使用离线数据。
 
 ## 通识选修学分统计
 
@@ -177,3 +177,7 @@ Android 登录与后台成绩同步只尝试统一认证，不再处理旧教务
 `HeadlessScoreSyncManager.runSync` 的 `APP_OPEN`（每进程一次）和 `ALARM`（设置间隔）在同一次认证后分别拉取成绩与考试。`SyncResult` 增加 `PARTIAL_SUCCESS`、`scoreSynced`、`examsSynced`、`examCount` 和 `examUpdatedCount`，各分支失败独立报告，不再次提交密码。考试由 `ExamQueryClient` 复用 Cookie，GET `EXAM_QUERY` 后携带校方所选 `xnxqid`/隐藏字段向固定 `EXAM_LIST` 查询，校验表头/行结构后才交给 `ExamUpdateStore` 原子保存。`ExamUpdatePolicy` 忽略顺序、教师及 rawText，识别新增、调整、移除；首次无有效本地缓存只建立基线，已有空缓存后出现记录可通知。通知通道 `classsche_exam_update_v1`、通知 ID `3102`，Intent action `com.classsche.mobile.action.OPEN_EXAM_UPDATES` 进入考试页。成功后重排考前提醒。离线验证：`node --test tests/android-exam-sync.test.mjs tests/android-login.test.mjs`（先构建 Android）。
 
 教务 SSO 协议：HTTP 客户端从可信 HTTPS IDS `/authserver/login` 的 `service` 参数识别固定教务回调。注册为 HTTP 时，只允许该主机/路径/标准端口的 GET（无 body）保持 HTTP，避免修改 CAS service 后票据校验循环；其他业务 HTTP 跳转改为 HTTPS。`HEADLESS_HTTP` 记录协议和票据存在标记，超限保留最近四跳，不输出完整 URL 查询参数。
+
+Cookie 复用更新（2026-12-03）：HTTP 登录客户端请求头直接来自共享 Store 对当前 URL 的读取，响应 Cookie 保存完成后再进入下一跳，不从扁平 name/value 猜测 Path、Domain 或 Secure；临时 CookieJar 不再提供出站 Cookie，仅用于验证码响应状态交接。`LoginResult.cookies` 为兼容 Map，重复名字取共享 Store 返回的首个匹配项。`SessionReuseCheck` 的 `sso-root-cookie` 场景验证根路径会话更新后首次刷新即可完成，避免旧合成 /njlgdx Cookie 遮挡新值。
+
+`CourseNotificationService` 在通知正文用“还有 N 分钟上课”显示剩余完整分钟。`SCREEN_ON` 和 `USER_PRESENT` 会立即刷新，`TIME_SET` 和 `TIMEZONE_CHANGED` 会重排闹钟。`CourseNotificationScheduler` 的 `CLASS_START`（requestCode 3004）触发“正在上课”状态切换。设备验收入口为 `RuntimeChecks phase=courseCountdown`。

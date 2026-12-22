@@ -11,7 +11,6 @@ import java.net.URLEncoder
 import java.net.URLDecoder
 import java.net.CookieManager
 import java.net.CookiePolicy
-import java.net.HttpCookie
 import java.net.URI
 import java.security.SecureRandom
 import javax.crypto.Cipher
@@ -30,6 +29,8 @@ internal class HeadlessLoginClient(
     // Timetable refresh and score sync have different executors. Share one auth attempt.
     private val loginLock = ReentrantLock()
   }
+  // Retain original response attributes only for a possible CAPTCHA handoff.
+  // Outgoing cookies always come from the shared store for the exact target URL.
   private val cookieJar = CookieManager(null, CookiePolicy.ACCEPT_ORIGINAL_SERVER)
   private var deadlineNanos = 0L
   private var registeredTeachingCallback: URI? = null
@@ -74,31 +75,19 @@ internal class HeadlessLoginClient(
   ): LoginResult {
     cookieJar.cookieStore.removeAll()
     registeredTeachingCallback = null
-    logger("HEADLESS_SESSION", "INFO", "优先复用已保存的教务 Cookie")
-    // Reuse WebView cookies within their original domain/path boundaries.
-    for (origin in listOf(timetableUrl, "https://ids.njust.edu.cn/authserver/")) {
-      sharedCookies.read(origin).split(';').forEach { raw ->
-        val parts = raw.trim().split('=', limit = 2)
-        if (parts.size == 2) {
-          val cookie = HttpCookie(parts[0], parts[1]).apply {
-            domain = URI(origin).host
-            path = if (origin.contains("ids.njust.edu.cn")) "/authserver" else "/njlgdx"
-            secure = true
-            version = 0
-          }
-          cookieJar.cookieStore.add(URI(origin), cookie)
-        }
-      }
-    }
+    logger("HEADLESS_SESSION", "INFO", "正在检查教务页面")
+    // A Cookie header has no Path/Domain/Secure attributes. Reconstructing them
+    // fabricates a second JSESSIONID at /njlgdx when the school rotates Path=/.
+    // That stale, longer-path cookie would shadow the new one until the next sync.
     val existing = fetchDocument(timetableUrl, null, allowSessionExpired = true)
     if (looksLikeTimetableDocument(existing)) {
-      logger("HEADLESS_SESSION", "SUCCESS", "教务 Cookie 有效，跳过统一认证和密码提交")
+      logger("HEADLESS_SESSION", "SUCCESS", "教务页面已就绪")
       return timetableResult(existing, timetableUrl, desiredSemester)
     }
     if (!looksLikeLoginDocument(existing) && existing.selectFirst("[data-classsche-session-expired]") == null) {
       throw IllegalStateException("页面解析错误：教务会话检查未返回课表或登录页，保留原缓存且不提交密码")
     }
-    logger("HEADLESS_SESSION", "INFO", "教务会话已失效，尝试复用统一认证会话恢复 SSO")
+    logger("HEADLESS_SESSION", "INFO", "正在进入统一认证")
     val loginDocument = fetchDocument(loginUrl, referer = null)
     if (loginDocument.selectFirst("#pwdEncryptSalt") != null) {
       return loginIdentity(loginDocument, timetableUrl, username, password, desiredSemester)
@@ -107,7 +96,7 @@ internal class HeadlessLoginClient(
     if (!looksLikeLoginDocument(loginDocument)) {
       val timetable = fetchDocument(timetableUrl, loginUrl)
       if (looksLikeTimetableDocument(timetable)) {
-        logger("HEADLESS_SESSION", "SUCCESS", "统一认证 Cookie 有效，已恢复教务会话，未提交密码")
+        logger("HEADLESS_SESSION", "SUCCESS", "教务页面已就绪")
         return timetableResult(timetable, timetableUrl, desiredSemester)
       }
       if (!looksLikeLoginDocument(timetable)) throw IllegalStateException("页面解析错误：SSO 后未返回有效课表，不提交密码")
@@ -120,7 +109,7 @@ internal class HeadlessLoginClient(
     if (!looksLikeLoginDocument(identityDocument)) {
       val timetable = fetchDocument(timetableUrl, identityDocument.location())
       if (looksLikeTimetableDocument(timetable)) {
-        logger("HEADLESS_SESSION", "SUCCESS", "统一认证 Cookie 有效，已恢复教务会话，未提交密码")
+        logger("HEADLESS_SESSION", "SUCCESS", "教务页面已就绪")
         return timetableResult(timetable, timetableUrl, desiredSemester)
       }
     }
@@ -248,11 +237,14 @@ internal class HeadlessLoginClient(
     return Base64.getEncoder().encodeToString(cipher.doFinal((randomText(64) + password).toByteArray(Charsets.UTF_8)))
   }
 
-  private fun sessionCookies(url: String): Map<String, String> = cookieJar.get(URI(url), emptyMap())["Cookie"].orEmpty()
-    .flatMap { it.split(';') }.mapNotNull { raw ->
+  private fun sessionCookies(url: String): Map<String, String> = buildMap {
+    sharedCookies.read(url).split(';').forEach { raw ->
       val pair = raw.trim().split('=', limit = 2)
-      if (pair.size == 2 && !pair[0].startsWith('$')) pair[0] to pair[1] else null
-    }.toMap()
+      // The browser orders matching paths from most to least specific. The
+      // legacy map result cannot express duplicates; keep its first match.
+      if (pair.size == 2 && !pair[0].startsWith('$') && pair[0] !in this) put(pair[0], pair[1])
+    }
+  }
 
   private fun fetchDocument(
     url: String,
@@ -340,8 +332,9 @@ internal class HeadlessLoginClient(
         setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
         setRequestProperty("User-Agent", userAgent)
         currentReferer?.let { setRequestProperty("Referer", it) }
-        cookieJar.get(URI(currentUrl), emptyMap())["Cookie"]?.joinToString("; ")
-          ?.takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
+        // receive() completes before following a redirect, so this includes the
+        // latest replacement/deletion with the browser's original scope rules.
+        sharedCookies.read(currentUrl).takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
       }
 
       if (currentMethod == "POST" && currentBody != null) {
@@ -411,7 +404,7 @@ internal class HeadlessLoginClient(
       return HttpResponse(code = code, body = body, url = currentUrl)
     }
 
-    throw IllegalStateException("登录目标网站跳转错误：连续 8 次重定向仍未建立教务会话，原缓存已保留；最近跳转：${redirects.takeLast(4).joinToString("；")}")
+    throw IllegalStateException("目标网站跳转错误：登录连续 8 次重定向仍未建立教务会话，原缓存已保留；最近跳转：${redirects.takeLast(4).joinToString("；")}")
   }
 
   private fun rememberTeachingCallback(target: URL) {

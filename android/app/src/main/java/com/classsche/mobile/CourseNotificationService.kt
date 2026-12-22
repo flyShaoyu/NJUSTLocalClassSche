@@ -7,7 +7,9 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
+import android.content.BroadcastReceiver
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
@@ -21,10 +23,18 @@ import java.time.LocalDateTime
 class CourseNotificationService : Service() {
   private val handler = Handler(Looper.getMainLooper())
   private var stopRequestedByApp = false
+  private val clockReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+      if (stopRequestedByApp || !foregroundStarted) return
+      if (intent.action == Intent.ACTION_TIME_CHANGED || intent.action == Intent.ACTION_TIMEZONE_CHANGED) {
+        CourseNotificationScheduler.sync(this@CourseNotificationService)
+      } else refreshNotificationState()
+    }
+  }
   private val refreshRunnable = object : Runnable {
     override fun run() {
       refreshNotificationState()
-      handler.postDelayed(this, 60_000L)
+      if (!stopRequestedByApp) handler.postDelayed(this, 60_000L)
     }
   }
   private var foregroundStarted = false
@@ -33,6 +43,12 @@ class CourseNotificationService : Service() {
     super.onCreate()
     stopRequestedByApp = false
     ensureChannels()
+    ContextCompat.registerReceiver(this, clockReceiver, IntentFilter().apply {
+      addAction(Intent.ACTION_SCREEN_ON)
+      addAction(Intent.ACTION_USER_PRESENT)
+      addAction(Intent.ACTION_TIME_CHANGED)
+      addAction(Intent.ACTION_TIMEZONE_CHANGED)
+    }, ContextCompat.RECEIVER_NOT_EXPORTED)
   }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -43,12 +59,13 @@ class CourseNotificationService : Service() {
 
     refreshNotificationState()
     handler.removeCallbacks(refreshRunnable)
-    handler.postDelayed(refreshRunnable, 60_000L)
-    return START_STICKY
+    if (!stopRequestedByApp) handler.postDelayed(refreshRunnable, 60_000L)
+    return if (stopRequestedByApp) START_NOT_STICKY else START_STICKY
   }
 
   override fun onDestroy() {
     handler.removeCallbacks(refreshRunnable)
+    unregisterReceiver(clockReceiver)
     scheduleRecoveryIfNeeded()
     super.onDestroy()
   }
@@ -90,11 +107,12 @@ class CourseNotificationService : Service() {
     )
 
     val now = LocalDateTime.now()
-    val minutesLeft = Duration.between(now, course.startAt).toMinutes().coerceAtLeast(0)
+    val beforeStart = now.isBefore(course.startAt)
     val title: String
     val text: String
-    if (now.isBefore(course.startAt)) {
+    if (beforeStart) {
       title = "下节课：${course.course.courseName}"
+      val minutesLeft = Duration.between(now, course.startAt).toMinutes()
       text = "${course.course.classroom.ifBlank { "地点待定" }} · ${TimetableScheduleHelper.formatCourseStartTime(course)} · 还有${minutesLeft}分钟上课"
     } else {
       title = "正在上课：${course.course.courseName}"
@@ -106,6 +124,7 @@ class CourseNotificationService : Service() {
       .setContentTitle(title)
       .setContentText(text)
       .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+      .setShowWhen(false)
       .setContentIntent(pendingIntent)
       .setOnlyAlertOnce(true)
       .setOngoing(true)

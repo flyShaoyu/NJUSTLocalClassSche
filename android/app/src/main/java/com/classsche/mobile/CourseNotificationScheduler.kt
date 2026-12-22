@@ -12,9 +12,11 @@ object CourseNotificationScheduler {
   private const val REQUEST_CODE_START = 3001
   private const val REQUEST_CODE_END = 3002
   private const val REQUEST_CODE_RECOVER = 3003
+  private const val REQUEST_CODE_CLASS_START = 3004
   const val ACTION_REMINDER_START = "com.classsche.mobile.action.REMINDER_START"
   const val ACTION_REMINDER_END = "com.classsche.mobile.action.REMINDER_END"
   const val ACTION_REMINDER_RECOVER = "com.classsche.mobile.action.REMINDER_RECOVER"
+  const val ACTION_CLASS_START = "com.classsche.mobile.action.CLASS_START"
 
   fun sync(context: Context) {
     cancelScheduledAlarms(context)
@@ -35,6 +37,9 @@ object CourseNotificationScheduler {
     val activeCourse = TimetableScheduleHelper.findNotificationWindowCourse(context, courses, leadMinutes, now)
     if (activeCourse != null) {
       scheduleEnd(context, activeCourse)
+      if (now.isBefore(activeCourse.startAt)) {
+        scheduleAlarm(context, REQUEST_CODE_CLASS_START, ACTION_CLASS_START, activeCourse.startAt)
+      }
       ContextCompat.startForegroundService(context, Intent(context, CourseNotificationService::class.java))
       return
     }
@@ -62,6 +67,7 @@ object CourseNotificationScheduler {
         sync(context)
       }
       ACTION_REMINDER_RECOVER -> sync(context)
+      ACTION_CLASS_START -> sync(context)
       else -> sync(context)
     }
   }
@@ -123,7 +129,8 @@ object CourseNotificationScheduler {
     listOf(
       REQUEST_CODE_START to ACTION_REMINDER_START,
       REQUEST_CODE_END to ACTION_REMINDER_END,
-      REQUEST_CODE_RECOVER to ACTION_REMINDER_RECOVER
+      REQUEST_CODE_RECOVER to ACTION_REMINDER_RECOVER,
+      REQUEST_CODE_CLASS_START to ACTION_CLASS_START
     ).forEach { (requestCode, action) ->
       val pendingIntent = PendingIntent.getBroadcast(
         context,

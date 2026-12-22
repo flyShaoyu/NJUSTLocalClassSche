@@ -48,6 +48,7 @@ internal object TeachingEvaluationClient {
       val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
       var url = initial
       var body = fields?.joinToString("&") { (key, value) -> URLEncoder.encode(key, charset) + "=" + URLEncoder.encode(value, charset) }
+      var receivedCookies = false
       fun timeout(): Int {
         val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
         if (left <= 0 || Thread.currentThread().isInterrupted) throw java.net.SocketTimeoutException("评教请求超过 45 秒")
@@ -65,6 +66,7 @@ internal object TeachingEvaluationClient {
           connection.useCaches = false
           connection.connectTimeout = timeout(); connection.readTimeout = timeout()
           connection.requestMethod = if (body == null) "GET" else "POST"
+          if (body == null) connection.setRequestProperty("Cache-Control", "no-cache")
           connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")
           connection.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
           connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9")
@@ -80,7 +82,9 @@ internal object TeachingEvaluationClient {
             connection.outputStream.use { it.write(encoded) }
           }
           val status = connection.responseCode
-          cookies.receive(url, connection.headerFields.filterKeys { it != null })
+          val responseHeaders = connection.headerFields.filterKeys { it != null }
+          cookies.receive(url, responseHeaders)
+          receivedCookies = receivedCookies || responseHeaders.keys.any { it.equals("Set-Cookie", ignoreCase = true) }
           if (status in listOf(301,302,303,307,308)) {
             // Following a 307/308 would resend a POST. Leave the outcome uncertain instead.
             check(body == null || status !in listOf(307,308)) { "评教提交返回 HTTP $status，需要重复发送表单；已停止，结果待核实" }
@@ -104,7 +108,7 @@ internal object TeachingEvaluationClient {
             }
             val document=Jsoup.parse(ByteArrayInputStream(bytes),null,url)
             if(document.selectFirst("input[type=password]")!=null)throw CampusLoginRequired("教务登录状态已失效，请先完成认证")
-            cookies.flush()
+            if (receivedCookies) cookies.flush()
             return document
           }
         } finally { connection.disconnect() }

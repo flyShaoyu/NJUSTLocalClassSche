@@ -10,7 +10,7 @@ import {renderCampusToolsPage} from '../dist/campus-tools-ui.js';
 const run=promisify(execFile);
 async function jar(dir){for(const e of await fs.readdir(dir,{withFileTypes:true})){const p=path.join(dir,e.name);if(e.isFile()&&e.name.endsWith('.jar'))return p;if(e.isDirectory()){const found=await jar(p);if(found)return found;}}}
 
-test('评教原生引擎离线服务：只读预览、真实状态确认、无重复提交及中断恢复',{timeout:30000},async t=>{
+test('评教原生引擎：只读预览、整批复核、待评补交与中断恢复',{timeout:45000},async t=>{
   const root=process.cwd(),classes=path.join(root,'android/app/build/tmp/kotlin-classes/debug');
   try{await fs.access(path.join(classes,'com/classsche/mobile/TeachingEvaluationEngine.class'));await run('javac',['-version']);}catch(error){if(error.code!=='ENOENT')throw error;t.skip('先构建 Android 并安装 JDK');return;}
   const artifacts=path.join(root,'artifacts'),temp=await fs.mkdtemp(path.join(artifacts,'evaluation-test-'));
@@ -19,7 +19,7 @@ test('评教原生引擎离线服务：只读预览、真实状态确认、无�
     const deps=[];for(const p of ['org.jetbrains.kotlin/kotlin-stdlib/1.9.24','org.jsoup/jsoup/1.18.1']){const found=await jar(path.join(cache,p));assert.ok(found);deps.push(found);}
     const cp=[temp,classes,...deps].join(path.delimiter);
     await run('javac',['-encoding','UTF-8','-cp',cp,'-d',temp,'tests/android/EvaluationCheck.java']);
-    const {stdout}=await run('java',['-cp',cp,'EvaluationCheck']);process.stdout.write(stdout);assert.match(stdout,/PASS evaluation: timeout/);
+    const {stdout}=await run('java',['-cp',cp,'EvaluationCheck']);process.stdout.write(stdout);assert.match(stdout,/PASS evaluation: full reread between rounds/);
   }finally{assert.equal(path.dirname(temp),artifacts);await fs.rm(temp,{recursive:true,force:true});}
 });
 

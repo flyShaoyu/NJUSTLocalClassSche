@@ -46,6 +46,7 @@ object HeadlessScoreSyncManager {
   )
 
   private val executor = Executors.newSingleThreadExecutor()
+  private val scoreSyncLock = Any()
   private val triggerPolicy = ScoreSyncTriggerPolicy()
   @Volatile private var syncInProgress = false
 
@@ -119,7 +120,12 @@ object HeadlessScoreSyncManager {
     )
 
     // One authenticated session serves both queries. A failed branch must not stop the other.
-    val scores = runCatching { syncScores(context, loginResult.cookies) }
+    val scores = runCatching {
+      syncScores(context) {
+        val cookie = loginResult.cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" }
+        fetchScoreRecordsWithCookies(context, cookie)
+      }
+    }
       .onFailure { log(context, "HEADLESS_SCORE_SYNC", "FAIL", "成绩同步失败：${FailureDetails.describe(it)}") }
     val exams = runCatching {
       val courses = TimetableParser.parse(loginResult.timetableHtml)
@@ -138,11 +144,22 @@ object HeadlessScoreSyncManager {
       scoreSynced = scores.isSuccess, examsSynced = exams.isSuccess)
   }
 
-  private fun syncScores(context: Context, cookies: Map<String, String>): Pair<Int, Int> {
-    val latestScores = fetchScoreRecordsWithCookies(context, cookies)
+  internal fun refreshAfterEvaluation(context: Context) {
+    syncScores(context) {
+      val cookie = WebViewLoginCookieStore.read(SCORE_LIST_URL)
+      check(cookie.isNotBlank()) { "教务会话已失效，请重新登录后更新成绩" }
+      fetchScoreRecordsWithCookies(context, cookie)
+    }
+  }
+
+  // 串行执行请求和写入，避免评教前发出的慢请求覆盖评教后的新成绩。
+  internal fun syncScores(context: Context, fetch: () -> JSONArray): Pair<Int, Int> = synchronized(scoreSyncLock) {
+    val account = CredentialStore.username(context)
+    val incoming = fetch()
+    check(account == CredentialStore.username(context)) { "登录账号已变化，请重新更新成绩" }
     val scoreFile = File(context.filesDir, SCORE_JSON_FILE)
     val previousScores = readScoreArrayFromFile(scoreFile)
-    scoreFile.writeText(latestScores.toString(), Charsets.UTF_8)
+    val latestScores = ScoreEvaluationGuide.saveScores(context, scoreFile, previousScores, incoming)
 
     val updatedItems = detectUpdatedScoreItems(previousScores, latestScores)
     val hasNewUpdates = previousScores.length() > 0 && updatedItems.isNotEmpty()
@@ -156,12 +173,12 @@ object HeadlessScoreSyncManager {
       log(context, "SCORE_UPDATE", "INFO", "本次未检测到新的成绩变动")
     }
     log(context, "HEADLESS_SCORE_SYNC", "SUCCESS", "成绩同步完成，共 ${latestScores.length()} 条")
-    return latestScores.length() to updatedItems.size
+    latestScores.length() to updatedItems.size
   }
 
   private fun fetchScoreRecordsWithCookies(
     context: Context,
-    cookies: Map<String, String>
+    cookie: String
   ): JSONArray {
     log(context, "HEADLESS_SCORE_FETCH", "START", "开始独立拉取成绩页")
     val connection = URL(SCORE_LIST_URL).openConnection() as HttpURLConnection
@@ -175,8 +192,8 @@ object HeadlessScoreSyncManager {
       connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
       connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")
       connection.setRequestProperty("Referer", TIMETABLE_URL)
-      if (cookies.isNotEmpty()) {
-        connection.setRequestProperty("Cookie", cookies.entries.joinToString("; ") { (name, value) -> "$name=$value" })
+      if (cookie.isNotBlank()) {
+        connection.setRequestProperty("Cookie", cookie)
       }
       val responseCode = connection.responseCode
       WebViewLoginCookieStore.receive(SCORE_LIST_URL, connection.headerFields.filterKeys { it != null })

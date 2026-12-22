@@ -186,3 +186,7 @@ Android 登录改动还应在构建后运行 `node --test tests/android-login.te
 邮件通知开关用 `MaterialSwitch`，开启蓝色/关闭灰色由 `res/color/mail_notification_track.xml` 与 `mail_notification_thumb.xml` 控制。收件间隔在 `SchoolMailIntervalPolicy.kt`：关闭、15分钟、1/10小时、1/2/5天；移除项向下一档较长间隔迁移，入口为 `NotificationDefaults.initialize` / `SchoolMailPolling.migrateInterval`。离线迁移回归：`tests/android-mail-preferences.test.mjs` / `tests/android/SchoolMailIntervalCheck.java`。
 
 SSO 重定向循环：`HeadlessLoginClient.kt` 的 `rememberTeachingCallback` / `isRegisteredHttpCallback` 保留校方 IDS 注册的固定 HTTP GET 回调，其余业务保持 HTTPS；`safeRoute` 脱敏记录协议、票据存在标记，超限附最近四跳。公开入口只读验证及限制见 `LOGIN-MIGRATION.md` 的 2026-11-15 记录；回归场景位于 `tests/android/SessionReuseCheck.java`。
+
+首次刷新循环、第二次成功：查 `HeadlessLoginClient.kt` 的每跳共享 Cookie 读取（禁止从扁平 Cookie 重建路径/Secure）与原始响应保存；`tests/android/SessionReuseCheck.java` 的 `sso-root-cookie` / `scoped-cookies` 复现根路径会话轮换、同名不同路径及兼容 Map 首项规则。原因和验证见 `LOGIN-MIGRATION.md` 的 2026-12-03 记录。
+
+课程锁屏倒计时见 `CourseNotificationService.kt` 的剩余分钟正文和亮屏广播，以及 `CourseNotificationScheduler.kt` 的 `CLASS_START` 闹钟。`CourseCountdownChecks.kt`（`RuntimeChecks phase=courseCountdown`）验证课前和上课后的通知正文。

@@ -132,7 +132,7 @@ function evaluationSetBusy(busy){
 function evaluationNotices(notices){return(notices||[]).map(message=>'<div class="error">'+e(message)+'</div>').join('');}
 async function scanEvaluation(){
   if(evaluationBusy)return;clearError();evaluationPlan=null;evaluationSetBusy(true);
-  document.getElementById('evaluationProgress').textContent='正在复用现有登录状态读取评教列表…';
+  document.getElementById('evaluationProgress').textContent='正在读取评教列表…';
   document.getElementById('evaluationResults').innerHTML='';
   try{
     const data=await request('evaluation.scan',{option:Number(document.getElementById('evaluationOption').value),lastOption:Number(document.getElementById('evaluationLast').value),comment:document.getElementById('evaluationComment').value},'evaluation.scan',1800000);
@@ -156,7 +156,7 @@ async function submitEvaluation(){
     const data=await request('evaluation.submit',{id:evaluationPlan.id},'evaluation.submit',1800000);
     evaluationPlan=null;
     const completed=data.items.filter(item=>item.state==='success').length;
-    document.getElementById('evaluationProgress').textContent=(data.stopped?'本次操作已停止':'本次操作已结束')+'，校方确认完成 '+completed+' 门；逐门结果如下';
+    document.getElementById('evaluationProgress').textContent=data.scoresUpdated?'评教已全部完成，成绩已更新':(data.stopped?'本次操作已停止':'本次操作已结束')+'，校方确认完成 '+completed+' 门；逐门结果如下';
     document.getElementById('evaluationResults').innerHTML=evaluationNotices(data.notices)+renderEvaluationItems(data.items);wireEvaluationLinks();
   }catch(err){error(err);if(err.code!=='CANCELLED')evaluationPlan=null;document.getElementById('evaluationProgress').textContent=err.code==='CANCELLED'?'已取消，尚未发送评价':'操作未完成，请核对结果后重新读取；本次不会自动重试';}
   finally{evaluationSetBusy(false);}

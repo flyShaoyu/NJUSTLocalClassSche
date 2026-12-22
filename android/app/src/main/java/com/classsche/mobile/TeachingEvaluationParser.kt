@@ -7,7 +7,7 @@ import java.security.MessageDigest
 
 internal object TeachingEvaluationParser {
   const val ENTRY = "https://bkjw.njust.edu.cn/njlgdx/xspj/xspj_find.do"
-  data class Course(val key: String, val title: String, val url: String, val listUrl: String, val completed: Boolean)
+  data class Course(val key: String, val title: String, val url: String, val listUrl: String, val completed: Boolean, val explicitlyPending: Boolean)
   data class Listing(val courses: List<Course>, val children: List<String>, val hasBatchConfirmation: Boolean)
   data class Form(val action: String, val fields: List<Pair<String, String>>, val fingerprint: String, val choices: List<String>, val charset: String)
   data class Settings(val option: Int = 0, val lastOption: Int = 1, val comment: String = "")
@@ -32,11 +32,17 @@ internal object TeachingEvaluationParser {
     return resolve(base, literal)
   }
 
-  fun key(url: String): String {
+  fun key(url: String): String = key(url, courseLink = false)
+
+  private fun key(url: String, courseLink: Boolean): String {
     val uri = URI(url)
     val path = uri.path.replace(Regex("xspj_(?:view|show)\\.do"), "xspj_edit.do")
-    val query = uri.rawQuery.orEmpty().split('&').filter { part ->
-      val name=part.substringBefore('=').lowercase()
+    val parts = uri.rawQuery.orEmpty().split('&')
+    // 校方同一条评价提交后会带上总评分 zpf 和 type=view。表单提交地址仍按完整参数校验。
+    val schoolCourse = courseLink && parts.any { it.startsWith("pj0502id=") } && parts.any { it.startsWith("jx0404id=") }
+    val query = parts.filter { part ->
+      val name = part.substringBefore('=').lowercase()
+      if (schoolCourse && (name == "zpf" || name == "type")) return@filter false
       part.isNotBlank() && name !in setOf("isview","isedit","_","timestamp","t","_t","execution","lt","ticket","jsessionid","sessionid") &&
         !name.contains("token") && !name.contains("csrf") && !name.contains("nonce")
     }.sorted().joinToString("&")
@@ -45,19 +51,22 @@ internal object TeachingEvaluationParser {
 
   private fun hash(value: String) = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 255) }
   private fun text(element: Element) = element.text().replace(Regex("\\s+"), " ").trim()
-  private fun completed(row: Element): Boolean {
-    fun statusLabel(value: String): Boolean {
-      val label=value.replace(Regex("\\s+"),"")
-      return label.startsWith("是否") && (label.contains("完成") || label.contains("已评")) || label.endsWith("状态")
-    }
+  private fun statusLabel(value: String): Boolean {
+    val label = value.replace(Regex("\\s+"), "")
+    return label.endsWith("状态") || (label.startsWith("是否") &&
+      listOf("完成", "评价", "评教", "已评", "提交").any { label.contains(it) })
+  }
+
+  private fun statusCells(row: Element): List<String> {
     val headerRow=row.closest("table")?.select("tr")?.firstOrNull { candidate -> candidate.children().any { statusLabel(it.text()) } }
-    val headers=headerRow?.children()
-    val cells=row.children()
-    if(headers!=null)for(index in 0 until minOf(headers.size,cells.size)) {
-      val label=headers[index].text().replace(Regex("\\s+"),"")
-      if((label.startsWith("是否") || label.endsWith("状态")) && cells[index].text().trim() in listOf("是","完成","已完成","已评价","已评教","已评","已提交"))return true
+    return headerRow?.children()?.zip(row.children()).orEmpty().mapNotNull { (header, cell) ->
+      if (statusLabel(header.text())) cell.text().trim() else null
     }
-    return cells.any { cell ->
+  }
+
+  private fun completed(row: Element, statuses: List<String> = statusCells(row)): Boolean {
+    if (statuses.any { it in listOf("是", "完成", "已完成", "已评价", "已评教", "已评", "已提交") }) return true
+    return row.children().any { cell ->
       cell.select("input,select,script").isEmpty() && Regex("^(?:评价状态[:：]\\s*)?(?:已评价|已评教|已完成|评价完成|评教完成|已提交|完成|已评)$").matches(cell.text().trim())
     }
   }
@@ -75,7 +84,10 @@ internal object TeachingEvaluationParser {
       val cells = row.children().toList().filter { it.tagName() in listOf("td", "th") }
       val title = cells.map { text(it) }.filter { it.isNotBlank() && !it.matches(Regex("\\d+")) && !Regex("^(?:评价|评教|查看|未评|已评|未完成|已完成|操作|提交)$").matches(it) }
         .take(4).joinToString(" · ").take(240).ifBlank { "待评课程" }
-      Course(key(url), title, url, document.location(), completed(row) || text(anchor).contains("查看"))
+      val statuses = statusCells(row)
+      val done = completed(row, statuses) || text(anchor).contains("查看")
+      val pending = !done && statuses.any { it in listOf("否", "待评", "未评", "未完成", "未评价", "未评教", "未提交") }
+      Course(key(url, courseLink = true), title, url, document.location(), done, pending)
     }.distinctBy { it.key }
     val children = document.select("a[title=点击进入评价],a[href*=xspj_list],a[href*=xspj_find]").filter { anchor ->
       !anchor.hasAttr("disabled") && anchor.closest("tr")?.let { !completed(it) } != false &&

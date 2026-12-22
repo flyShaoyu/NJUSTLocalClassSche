@@ -224,7 +224,20 @@ class CampusToolsActivity : AppCompatActivity() {
                 val result=evaluation.submit(input.getString("id")) { evaluationProgress(id,it) }
                 evaluationPlan=null
                 AppDebugLog.append(this@CampusToolsActivity,"EVALUATION","INFO","评教操作结束，已确认 ${result.items.count { it.state=="success" }} 门，停止=${result.stopped}")
-                TeachingEvaluationJson.outcome(result)
+                val outcome = TeachingEvaluationJson.outcome(result)
+                if (result.allCompleted) {
+                  val total = result.items.size
+                  evaluationProgress(id, TeachingEvaluationEngine.Progress("评教已全部完成，正在更新成绩", total, total, items = result.items))
+                  try {
+                    HeadlessScoreSyncManager.refreshAfterEvaluation(applicationContext)
+                    outcome.put("scoresUpdated", true)
+                  } catch (error: Exception) {
+                    val detail = FailureDetails.describe(error)
+                    AppDebugLog.append(applicationContext, "EVALUATION", "WARN", "评教后更新成绩失败：$detail")
+                    outcome.getJSONArray("notices").put("评教已全部完成，成绩更新失败：$detail")
+                  }
+                }
+                outcome
               }
               else -> error("未知操作")
             }

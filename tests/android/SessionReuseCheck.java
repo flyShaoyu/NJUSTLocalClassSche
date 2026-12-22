@@ -52,6 +52,11 @@ public final class SessionReuseCheck {
     public boolean usingProxy() { return false; }
     public OutputStream getOutputStream() { return new ByteArrayOutputStream(); }
     boolean hasCookie(String value) { return Objects.toString(getRequestProperty("Cookie"), "").contains(value); }
+    String firstSessionCookie() {
+      return Arrays.stream(Objects.toString(getRequestProperty("Cookie"), "").split(";"))
+        .map(String::trim).filter(value->value.startsWith("JSESSIONID="))
+        .map(value->value.substring("JSESSIONID=".length())).findFirst().orElse("");
+    }
     void response(int status, String content) { code = status; body = content; }
     void redirect(String target) { response(302, ""); location = target; }
     public int getResponseCode() throws IOException {
@@ -64,11 +69,22 @@ public final class SessionReuseCheck {
         if (scenario.equals("timeout")) throw new SocketTimeoutException("fixture timeout");
         if (scenario.equals("http500")) response(500, "site failure");
         else if (scenario.equals("malformed")) response(200, "<h1>site maintenance</h1>");
-        else if (hasCookie("JSESSIONID=teacher-fixture")) response(200, TABLE_HTML);
+        else if (scenario.equals("sso-root-cookie") ? firstSessionCookie().equals("teacher-fixture") : hasCookie("JSESSIONID=teacher-fixture")) response(200, TABLE_HTML);
         else if (scenario.equals("expired401")) response(401, "");
         else response(200, "<input type='password'>");
       } else if (path.endsWith("indexsso.jsp")) {
-        if ((scenario.equals("sso-http-service") || scenario.equals("sso-cycle") || scenario.equals("sso-unregistered-http")) && url.getQuery()!=null && url.getQuery().contains("ticket=")) {
+        if (scenario.equals("sso-root-cookie")) {
+          if (url.getQuery()!=null && url.getQuery().contains("ticket=")) {
+            check(url.getProtocol().equals("https"),"School returns HTTPS ticket callback despite HTTP service");
+            headers=Map.of("Set-Cookie",List.of("JSESSIONID=teacher-fixture; Path=/; HttpOnly"));
+            redirect("http://bkjw.njust.edu.cn/njlgdx/indexsso.jsp");
+          } else if (url.getProtocol().equals("http")) {
+            check(firstSessionCookie().equals("teacher-fixture"),"HTTP callback must use the newly issued root cookie");
+            redirect(LOGIN);
+          } else if (firstSessionCookie().equals("teacher-fixture")) {
+            redirect("https://bkjw.njust.edu.cn/njlgdx/framework/main.jsp");
+          } else redirect(IDS+"login?service=http%3A%2F%2Fbkjw.njust.edu.cn%2Fnjlgdx%2Findexsso.jsp");
+        } else if ((scenario.equals("sso-http-service") || scenario.equals("sso-cycle") || scenario.equals("sso-unregistered-http")) && url.getQuery()!=null && url.getQuery().contains("ticket=")) {
           check(method.equals("GET"), "CAS callback must never submit a password");
           if (scenario.equals("sso-unregistered-http")) {
             check(url.getProtocol().equals("https"), "unregistered HTTP callback must not be allowed");
@@ -103,7 +119,8 @@ public final class SessionReuseCheck {
         } else {
           identityGets++;
           if (hasCookie("TGC=valid-sso")) {
-            if (scenario.equals("sso-http-service") || scenario.equals("sso-cycle") || scenario.equals("sso-unregistered-http")) redirect("http://bkjw.njust.edu.cn/njlgdx/indexsso.jsp?ticket=fixture-ticket-"+identityGets);
+            if (scenario.equals("sso-root-cookie")) redirect(LOGIN+"?ticket=fixture-ticket-"+identityGets);
+            else if (scenario.equals("sso-http-service") || scenario.equals("sso-cycle") || scenario.equals("sso-unregistered-http")) redirect("http://bkjw.njust.edu.cn/njlgdx/indexsso.jsp?ticket=fixture-ticket-"+identityGets);
             else redirect("https://bkjw.njust.edu.cn/njlgdx/framework/main.jsp");
           }
           else response(200, FORM);
@@ -131,7 +148,9 @@ public final class SessionReuseCheck {
   }
 
   static void login(SharedStore store, String password) {
-    check(client(store).login(LOGIN, TABLE, "fixture-student", password, "").getTimetableHtml().contains("kbtable"), "invalid timetable");
+    var result=client(store).login(LOGIN, TABLE, "fixture-student", password, "");
+    check(result.getTimetableHtml().contains("kbtable"), "invalid timetable");
+    check("teacher-fixture".equals(result.getCookies().get("JSESSIONID")),"Session result must include saved or newly issued teaching cookie");
   }
 
   static void reset(String name) { scenario=name; passwordPosts=0; captchaChecks=0; identityGets=0; timetableGets=0; httpCallbacks=0; messages.clear(); }
@@ -156,6 +175,15 @@ public final class SessionReuseCheck {
     check(passwordPosts==0 && captchaChecks==0 && identityGets==0 && timetableGets==2, "valid cookie must bypass authentication, even without a saved password");
     System.out.println("PASS valid session reused by two new clients without password");
 
+    reset("scoped-cookies");SharedStore scoped=new SharedStore();
+    scoped.seed(TABLE,"JSESSIONID=stale; Path=/; HttpOnly");
+    scoped.seed(TABLE,"JSESSIONID=teacher-fixture; Path=/njlgdx; Secure; HttpOnly");
+    scoped.seed("https://bkjw.njust.edu.cn/private/","PRIVATE_ONLY=private-fixture; Path=/private; Secure");
+    login(scoped,"");
+    check(identityGets==0&&passwordPosts==0,"Valid specific-path session must not start authentication");
+    check(scoped.read(TABLE).contains("JSESSIONID=stale")&&scoped.read(TABLE).contains("JSESSIONID=teacher-fixture"),"Legitimate same-name cookies at different paths must not be deleted or flattened");
+    System.out.println("PASS browser cookie scope: retain legitimate paths, prefer specific session in map result, no scope reconstruction");
+
     for (String name : List.of("relogin", "expired401")) {
       reset(name);
       SharedStore store = new SharedStore();
@@ -175,6 +203,19 @@ public final class SessionReuseCheck {
     login(sso, "");
     check(passwordPosts==0 && captchaChecks==0 && identityGets==1, "CAS SSO should restore teaching session without password");
     System.out.println("PASS existing CAS session restores teaching session without password");
+
+    reset("sso-root-cookie");SharedStore rotatedRoot=new SharedStore();
+    rotatedRoot.seed(IDS,"TGC=valid-sso; Path=/authserver; Secure; HttpOnly");
+    rotatedRoot.seed(TABLE,"JSESSIONID=stale; Path=/; HttpOnly");
+    try {login(rotatedRoot,"fixture-password");}
+    catch(IllegalStateException error){
+      login(rotatedRoot,"fixture-password");
+      throw new AssertionError("REPRODUCED: first refresh loops after root Cookie rotation; second refresh immediately succeeds",error);
+    }
+    check(passwordPosts==0&&identityGets==1,"Root cookie replacement should complete the first refresh without a password retry");
+    login(rotatedRoot,"fixture-password");
+    check(identityGets==1,"Next refresh must reuse the already restored teaching session");
+    System.out.println("PASS root Cookie rotation: HTTPS ticket -> HTTP callback -> HTTPS callback succeeds on first refresh; no fabricated path or password retry");
 
     for(String name:List.of("sso-http-service","sso-unregistered-http")) {
       reset(name);SharedStore service=new SharedStore();

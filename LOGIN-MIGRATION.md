@@ -24,3 +24,11 @@
 `HeadlessLoginClient` 现在从可信 HTTPS IDS 登录地址读取并核验该固定 service，仅允许注册为 HTTP 的 `bkjw.njust.edu.cn/njlgdx/indexsso.jsp` 使用无请求体的 GET 回调，原始票据和 Cookie 按规则传递，Secure Cookie 不降级。其他教务业务页仍升级为 HTTPS，账号密码仍只经 HTTPS 提交。8 次跳转上限不变，异常不自动清 Cookie 或重交密码。诊断记录源/目标协议、是否有票据和教务 service 协议，隐藏所有参数值；超限附最近四跳。
 
 离线 `SessionReuseCheck` 模拟注册 HTTP 回调及去票据后的 Cookie 中转、未注册回调保持 HTTPS、真实循环停止和票据日志脱敏。未用真实账号执行密码提交；最终校方会话仍需手机验证。
+
+## 2026-12-03 首次循环、再次刷新成功
+
+新日志显示 IDS 返回 HTTPS 带票据回调，校方随后依次跳转 HTTP 无票据回调、HTTPS 无票据回调；用户第二次刷新立即成功。只读验证确认当前公开 HTTP SSO 入口会 302 到 HTTPS，因此协议转换本身不能直接认定为失败。
+
+离线使用原版客户端复现了完全相同的四跳循环和“第一次失败、第二次成功”：已有 Path=/ 的旧 JSESSIONID 被导入本地 CookieJar 时人为改成 Path=/njlgdx 且 Secure=true；回调新发的 Path=/ Cookie 未能替换这份合成 Cookie，HTTPS 请求仍优先携带旧值。新值已写入共享 WebView，所以第二次启动客户端反而可成功。
+
+现已删除扁平 Cookie 的属性重建；每一次请求均按完整目标 URL 读取共享 CookieStore，响应的原始 Set-Cookie 完成保存后才跟随下一跳，路径、Domain、Secure、覆盖和删除交给浏览器处理。临时 CookieJar 仅保留本次响应的属性用于验证码交接。兼容 Map 返回值在确有同名不同路径时取浏览器给出的首项，不删除合法 Cookie。HTTP 固定回调限制、8 次上限和不重复提交密码的规则保持。离线新增根路径会话轮换和合法同名不同路径测试；未使用真实账号密码执行校方登录。
