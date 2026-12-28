@@ -2,7 +2,9 @@ package com.classsche.mobile
 
 import android.app.AlarmManager
 import android.app.PendingIntent
-import android.content.BroadcastReceiver
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -37,11 +39,7 @@ object HeadlessScoreSyncScheduler {
     )
   }
 
-  fun handleAlarm(
-    context: Context,
-    action: String?,
-    pendingResult: BroadcastReceiver.PendingResult
-  ) {
+  fun handleAlarm(context: Context, action: String?) {
     scheduleNext(context)
     AppDebugLog.append(
       context.applicationContext,
@@ -52,11 +50,13 @@ object HeadlessScoreSyncScheduler {
     val skipReason = ScoreSyncSettings.skipReason(context.applicationContext)
     if (skipReason != null) {
       AppDebugLog.append(context.applicationContext, "HEADLESS_SCORE_SYNC", "SKIP", skipReason)
-      pendingResult.finish()
       return
     }
-    HeadlessScoreSyncManager.runSync(context.applicationContext, reason = "ALARM") {
-      pendingResult.finish()
+    val job = JobInfo.Builder(REQUEST_CODE_SYNC, ComponentName(context, HeadlessScoreSyncJobService::class.java))
+      .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+      .build()
+    if (context.getSystemService(JobScheduler::class.java).schedule(job) != JobScheduler.RESULT_SUCCESS) {
+      AppDebugLog.append(context, "HEADLESS_SCORE_SCHEDULE", "FAIL", "系统未接受本次同步任务，将按设置间隔再次检查")
     }
   }
 
@@ -71,6 +71,7 @@ object HeadlessScoreSyncScheduler {
   }
 
   fun cancel(context: Context) {
+    context.getSystemService(JobScheduler::class.java).cancel(REQUEST_CODE_SYNC)
     val alarmManager = context.applicationContext.getSystemService(AlarmManager::class.java)
     val pendingIntent = buildPendingIntent(context.applicationContext)
     alarmManager.cancel(pendingIntent)

@@ -71,7 +71,7 @@ internal class IdentityQrLoginController(
     override fun run() {
       if (!active || !authenticationStarted || terminalError || !hostResumed) return
       val now = SystemClock.elapsedRealtime()
-      if (now - authenticationProgressAt > 20_000L || now - authenticationStartedAt > 60_000L) {
+      if (now - authenticationProgressAt > UniversityEndpoints.READ_TIMEOUT_MS || now - authenticationStartedAt > UniversityEndpoints.LOGIN_TIMEOUT_MS) {
         fail("微信已确认，但$authenticationStep 超时；请关闭弹窗后重试，已保存的登录状态会保留")
       } else handler.postDelayed(this, 1000L)
     }

@@ -225,10 +225,12 @@ internal class CampusDataClient(private val logger: (String, String, String) -> 
         }) { "目标网站跳转错误：非预期地址 ${safe(url)}" }
         require(values == null || target.host == "bkjw.njust.edu.cn") { "不允许向认证页提交密码或表单" }
         val connection = target.openConnection() as HttpURLConnection
+        val started = System.nanoTime()
         try {
           connection.instanceFollowRedirects = false
           if(target.path.startsWith("/uopac/reader/")) connection.useCaches=false
-          connection.connectTimeout = 15000; connection.readTimeout = 25000
+          connection.connectTimeout = UniversityEndpoints.CONNECT_TIMEOUT_MS
+          connection.readTimeout = if (target.host == "bkjw.njust.edu.cn") UniversityEndpoints.READ_TIMEOUT_MS else 25_000
           connection.requestMethod = if (values == null) "GET" else "POST"
           connection.setRequestProperty("User-Agent", UA)
           connection.setRequestProperty("Accept", "text/html,application/json,*/*")
@@ -258,6 +260,8 @@ internal class CampusDataClient(private val logger: (String, String, String) -> 
             store.flush()
             return url to body
           }
+        } catch (error: java.net.SocketTimeoutException) {
+          throw FailureDetails.requestTimeout(connection, started, error)
         } catch (error: Exception) {
           val detail = error.message.orEmpty().replace(Regex("https?://[^\\s）)。]+")) { match -> runCatching { safe(match.value) }.getOrDefault("目标页面") }
           throw IllegalStateException("${FailureDetails.describe(IllegalStateException(detail, error))}（${safe(url)}）", error)

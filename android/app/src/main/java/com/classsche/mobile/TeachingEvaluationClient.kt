@@ -49,10 +49,10 @@ internal object TeachingEvaluationClient {
       var url = initial
       var body = fields?.joinToString("&") { (key, value) -> URLEncoder.encode(key, charset) + "=" + URLEncoder.encode(value, charset) }
       var receivedCookies = false
-      fun timeout(): Int {
+      fun timeout(limit: Int = UniversityEndpoints.READ_TIMEOUT_MS): Int {
         val left = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
         if (left <= 0 || Thread.currentThread().isInterrupted) throw java.net.SocketTimeoutException("评教请求超过 45 秒")
-        return left.coerceIn(1,15000).toInt()
+        return left.coerceAtMost(limit.toLong()).toInt()
       }
       repeat(8) {
         val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastRequest)
@@ -64,7 +64,8 @@ internal object TeachingEvaluationClient {
         try {
           connection.instanceFollowRedirects = false
           connection.useCaches = false
-          connection.connectTimeout = timeout(); connection.readTimeout = timeout()
+          connection.connectTimeout = timeout(UniversityEndpoints.CONNECT_TIMEOUT_MS)
+          connection.readTimeout = timeout()
           connection.requestMethod = if (body == null) "GET" else "POST"
           if (body == null) connection.setRequestProperty("Cache-Control", "no-cache")
           connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")
@@ -111,6 +112,8 @@ internal object TeachingEvaluationClient {
             if (receivedCookies) cookies.flush()
             return document
           }
+        } catch (error: java.net.SocketTimeoutException) {
+          throw FailureDetails.requestTimeout(connection, lastRequest, error)
         } finally { connection.disconnect() }
       }
       error("目标网站跳转错误：评教请求重定向次数过多")

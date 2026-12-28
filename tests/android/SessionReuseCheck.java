@@ -62,6 +62,7 @@ public final class SessionReuseCheck {
     public int getResponseCode() throws IOException {
       if (code != -1) return code;
       String path = url.getPath();
+      check(getConnectTimeout() == 15_000 && getReadTimeout() == 40_000, "unexpected login timeout budget");
       if (url.getHost().equals("ids.njust.edu.cn")) check(!hasCookie("teacher-fixture"), "teaching cookie leaked to IDS");
       else check(!hasCookie("ids-fixture"), "IDS cookie leaked to teaching host");
       if (path.endsWith("xskb_list.do")) {
@@ -82,7 +83,7 @@ public final class SessionReuseCheck {
             check(firstSessionCookie().equals("teacher-fixture"),"HTTP callback must use the newly issued root cookie");
             redirect(LOGIN);
           } else if (firstSessionCookie().equals("teacher-fixture")) {
-            redirect("https://bkjw.njust.edu.cn/njlgdx/framework/main.jsp");
+            redirect("https://bkjw.njust.edu.cn/njlgdx/xk/LoginToXk");
           } else redirect(IDS+"login?service=http%3A%2F%2Fbkjw.njust.edu.cn%2Fnjlgdx%2Findexsso.jsp");
         } else if ((scenario.equals("sso-http-service") || scenario.equals("sso-cycle") || scenario.equals("sso-unregistered-http")) && url.getQuery()!=null && url.getQuery().contains("ticket=")) {
           check(method.equals("GET"), "CAS callback must never submit a password");
@@ -126,6 +127,9 @@ public final class SessionReuseCheck {
           else response(200, FORM);
           headers = Map.of("Set-Cookie", List.of("JSESSIONID=ids-fixture; Path=/authserver; Secure; HttpOnly"));
         }
+      } else if (path.endsWith("/xk/LoginToXk")) {
+        check(method.equals("GET") && firstSessionCookie().equals("teacher-fixture"), "missing session on intermediate landing");
+        redirect("http://bkjw.njust.edu.cn/njlgdx/framework/main.jsp");
       } else if (path.endsWith("framework/main.jsp")) {
         check(url.getProtocol().equals("https"), "Business pages must remain HTTPS");
         response(200, "<h1>Teaching portal</h1>");
@@ -213,6 +217,7 @@ public final class SessionReuseCheck {
       throw new AssertionError("REPRODUCED: first refresh loops after root Cookie rotation; second refresh immediately succeeds",error);
     }
     check(passwordPosts==0&&identityGets==1,"Root cookie replacement should complete the first refresh without a password retry");
+    check(timetableGets==2 && messages.stream().anyMatch(s->s.contains("/xk/LoginToXk")), "SSO should follow the school landing and validate the timetable once");
     login(rotatedRoot,"fixture-password");
     check(identityGets==1,"Next refresh must reuse the already restored teaching session");
     System.out.println("PASS root Cookie rotation: HTTPS ticket -> HTTP callback -> HTTPS callback succeeds on first refresh; no fabricated path or password retry");
@@ -239,7 +244,13 @@ public final class SessionReuseCheck {
     for (String name : List.of("timeout", "http500", "malformed")) {
       reset(name);
       try { login(new SharedStore(), "fixture-password"); throw new AssertionError("Expected failure"); }
-      catch (Exception expected) { check(passwordPosts==0 && identityGets==0, "network/parse failures must not trigger credential login"); }
+      catch (Exception expected) {
+        check(passwordPosts==0 && identityGets==0 && timetableGets==1, "network/parse failures must not trigger retries");
+        if (name.equals("timeout")) {
+          check(expected instanceof SocketTimeoutException && expected.getMessage().contains("bkjw.njust.edu.cn/njlgdx/xskb/xskb_list.do")
+            && expected.getMessage().contains("秒"), "timeout should identify the page and elapsed wait");
+        }
+      }
       System.out.println("PASS " + name + ": no password fallback");
     }
 

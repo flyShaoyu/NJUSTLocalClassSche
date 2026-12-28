@@ -6,6 +6,7 @@ import org.jsoup.nodes.Element
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
 import java.net.URL
 import java.net.URLEncoder
 import java.net.URLDecoder
@@ -55,8 +56,8 @@ internal class HeadlessLoginClient(
     password: String,
     desiredSemester: String = ""
   ): LoginResult {
-    check(loginLock.tryLock(15, TimeUnit.SECONDS)) { "等待登录验证超时：其他数据同步仍在进行，请稍后重试" }
-    deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+    check(loginLock.tryLock(UniversityEndpoints.READ_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)) { "等待登录验证超时：其他数据同步仍在进行，请稍后重试" }
+    deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(UniversityEndpoints.LOGIN_TIMEOUT_MS)
     try {
       return loginWithSession(loginUrl, timetableUrl, username, password, desiredSemester)
     } finally {
@@ -64,10 +65,10 @@ internal class HeadlessLoginClient(
     }
   }
 
-  private fun remainingTimeout(): Int {
+  private fun remainingTimeout(limit: Int = UniversityEndpoints.READ_TIMEOUT_MS): Int {
     val remaining = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-    if (remaining <= 0 || Thread.currentThread().isInterrupted) throw java.net.SocketTimeoutException("登录验证总时间超过 60 秒，原缓存已保留")
-    return remaining.coerceAtMost(10000).coerceAtLeast(1).toInt()
+    if (remaining <= 0 || Thread.currentThread().isInterrupted) throw SocketTimeoutException("登录验证等待时间已用尽")
+    return remaining.coerceAtMost(limit.toLong()).toInt()
   }
 
   private fun loginWithSession(
@@ -326,7 +327,7 @@ internal class HeadlessLoginClient(
         requestMethod = currentMethod
         useCaches = false
         instanceFollowRedirects = false
-        connectTimeout = remainingTimeout()
+        connectTimeout = remainingTimeout(UniversityEndpoints.CONNECT_TIMEOUT_MS)
         readTimeout = remainingTimeout()
         setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
@@ -337,19 +338,22 @@ internal class HeadlessLoginClient(
         sharedCookies.read(currentUrl).takeIf { it.isNotBlank() }?.let { setRequestProperty("Cookie", it) }
       }
 
-      if (currentMethod == "POST" && currentBody != null) {
-        connection.doOutput = true
-        connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-        connection.outputStream.use { output ->
-          output.write(currentBody!!.toByteArray(Charsets.UTF_8))
+      val started = System.nanoTime()
+      val code: Int
+      val body: ByteArray
+      val location: String?
+      try {
+        if (currentMethod == "POST" && currentBody != null) {
+          connection.doOutput = true
+          connection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+          connection.outputStream.use { output ->
+            output.write(currentBody!!.toByteArray(Charsets.UTF_8))
+          }
         }
-      }
-
-      val code = connection.responseCode
-      val responseHeaders = LoginCookiePolicy.filterHeaders(currentUrl, connection.headerFields.filterKeys { it != null })
-      cookieJar.put(URI(currentUrl), responseHeaders)
-      val body = (if (code >= 400) connection.errorStream else connection.inputStream)
-        ?.use { input ->
+        code = connection.responseCode
+        val headers = LoginCookiePolicy.filterHeaders(currentUrl, connection.headerFields.filterKeys { it != null })
+        location = connection.getHeaderField("Location")
+        body = (if (code >= 400) connection.errorStream else connection.inputStream)?.use { input ->
           val output = java.io.ByteArrayOutputStream()
           val buffer = ByteArray(8192)
           while (true) {
@@ -359,13 +363,16 @@ internal class HeadlessLoginClient(
             output.write(buffer, 0, size)
           }
           output.toByteArray()
-        }
-        ?: ByteArray(0)
-      val location = connection.getHeaderField("Location")
-      connection.disconnect()
-      // Keep each original Set-Cookie, rather than copying a flat name/value map
-      // across hosts. This also propagates expired cookies and rotating sessions.
-      sharedCookies.receive(currentUrl, responseHeaders)
+        } ?: ByteArray(0)
+        cookieJar.put(URI(currentUrl), headers)
+        sharedCookies.receive(currentUrl, headers)
+      } catch (error: SocketTimeoutException) {
+        throw FailureDetails.requestTimeout(connection, started, error)
+      } finally {
+        connection.disconnect()
+      }
+      val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+      if (elapsed >= 3000) logger("HEADLESS_HTTP", "INFO", "$currentMethod ${target.host}${target.path.substringBefore(';')} 耗时 ${elapsed}ms")
 
       if (code in 300..399 && !location.isNullOrBlank()) {
         currentReferer = currentUrl

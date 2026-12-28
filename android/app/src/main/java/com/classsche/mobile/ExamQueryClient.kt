@@ -53,11 +53,13 @@ internal class ExamQueryClient(
     val address = target.host + target.path
     val step = if (url == queryUrl) "考试查询页" else "考试列表页"
     val connection = target.openConnection() as HttpURLConnection
+    val started = System.nanoTime()
     try {
       connection.requestMethod = method
       connection.instanceFollowRedirects = false
       connection.useCaches = false
-      connection.connectTimeout = 10000; connection.readTimeout = 10000
+      connection.connectTimeout = UniversityEndpoints.CONNECT_TIMEOUT_MS
+      connection.readTimeout = UniversityEndpoints.READ_TIMEOUT_MS
       connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")
       connection.setRequestProperty("Accept", "text/html,application/xhtml+xml,*/*")
       connection.setRequestProperty("Referer", referer)
@@ -81,6 +83,9 @@ internal class ExamQueryClient(
         }
         output.toByteArray()
       }
+    } catch (error: java.net.SocketTimeoutException) {
+      val timeout = FailureDetails.requestTimeout(connection, started, error)
+      throw IllegalStateException("$step：${FailureDetails.describe(timeout)}", timeout)
     } catch (error: Exception) {
       throw IllegalStateException("$step：${FailureDetails.describe(error)}（$address）", error)
     } finally {

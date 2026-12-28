@@ -2791,12 +2791,13 @@ class MainActivity : AppCompatActivity() {
   private fun fetchScoreRecordsWithCookies(cookies: Map<String, String>): JSONArray {
     appendDebugLog("HEADLESS_SCORE_TEST", "INFO", "开始独立拉取成绩页")
     val connection = URL(SCORE_LIST_URL).openConnection() as HttpURLConnection
+    val started = System.nanoTime()
     try {
       connection.requestMethod = "GET"
       connection.useCaches = false
       connection.instanceFollowRedirects = false
-      connection.connectTimeout = 10000
-      connection.readTimeout = 10000
+      connection.connectTimeout = UniversityEndpoints.CONNECT_TIMEOUT_MS
+      connection.readTimeout = UniversityEndpoints.READ_TIMEOUT_MS
       connection.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
       connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
       connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")
@@ -2811,6 +2812,8 @@ class MainActivity : AppCompatActivity() {
       val document = org.jsoup.Jsoup.parse(java.io.ByteArrayInputStream(bytes), null, SCORE_LIST_URL)
       appendDebugLog("HEADLESS_SCORE_TEST", "INFO", "成绩测试页面标题=${document.title().ifBlank { "-" }}")
       return parseScoreDocument(document)
+    } catch (error: java.net.SocketTimeoutException) {
+      throw FailureDetails.requestTimeout(connection, started, error)
     } finally {
       connection.disconnect()
     }
@@ -4984,7 +4987,7 @@ class MainActivity : AppCompatActivity() {
                 }
               }
             }
-          }, 5000)
+          }, UniversityEndpoints.READ_TIMEOUT_MS.toLong())
         }
       }
     }
@@ -4996,7 +4999,7 @@ class MainActivity : AppCompatActivity() {
         updateLoginActionState()
         updateStatus("登录等待超时，请检查网络或重新加载登录页后重试")
       }
-    }, 45_000)
+    }, UniversityEndpoints.LOGIN_TIMEOUT_MS)
   }
 
   private fun captureTimetablePage(
@@ -5757,8 +5760,11 @@ class MainActivity : AppCompatActivity() {
     block: (HttpURLConnection) -> T
   ): T {
     val connection = openSessionConnection(url, method, referer, sessionCookies)
+    val started = System.nanoTime()
     return try {
       block(connection)
+    } catch (error: java.net.SocketTimeoutException) {
+      throw FailureDetails.requestTimeout(connection, started, error)
     } finally {
       connection.disconnect()
     }
@@ -5774,8 +5780,8 @@ class MainActivity : AppCompatActivity() {
     connection.requestMethod = method.uppercase()
     connection.useCaches = false
     connection.instanceFollowRedirects = false
-    connection.connectTimeout = 10000
-    connection.readTimeout = 10000
+    connection.connectTimeout = UniversityEndpoints.CONNECT_TIMEOUT_MS
+    connection.readTimeout = UniversityEndpoints.READ_TIMEOUT_MS
     connection.setRequestProperty("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
     connection.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
     connection.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome Mobile Safari/537.36")

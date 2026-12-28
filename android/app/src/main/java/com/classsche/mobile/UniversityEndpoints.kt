@@ -1,6 +1,9 @@
 package com.classsche.mobile
 
 internal object UniversityEndpoints {
+  const val CONNECT_TIMEOUT_MS = 15_000
+  const val READ_TIMEOUT_MS = 40_000
+  const val LOGIN_TIMEOUT_MS = 120_000L
   const val ORIGIN = "https://bkjw.njust.edu.cn"
   const val PORTAL_LOGIN = "https://ids.njust.edu.cn/authserver/login?service=https%3A%2F%2Fehall2.njust.edu.cn%2Flogin"
   // Opening settings must show the form, even when a CAS SSO session exists.
