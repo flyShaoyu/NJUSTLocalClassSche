@@ -2,11 +2,11 @@ package com.classsche.mobile
 
 import org.json.JSONObject
 
-/** Only a manually confirmed operation on the school's own page can change a selection. */
+/** Manual actions and authorized background tasks use the school's own controls. */
 internal object CourseEnrollmentFeature {
   const val PAGE = "enrollment"
   const val PREVIEW = "enrollment-preview"
-  val readActions = setOf("enrollment.batches", "enrollment.courses", "enrollment.preview")
+  val localActions = setOf("enrollment.batches", "enrollment.courses", "enrollment.preview", "enrollment.watch")
   const val TITLE = "选课 / 抢课"
   const val UNAVAILABLE_MESSAGE = "请在选课页面手动操作"
   const val browseEnabled = true

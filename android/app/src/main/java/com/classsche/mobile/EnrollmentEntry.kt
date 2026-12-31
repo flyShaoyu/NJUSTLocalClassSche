@@ -9,6 +9,8 @@ internal object EnrollmentEntry {
     val term: String, val label: String, val phase: String, val start: String, val end: String,
     private val keys: List<String>
   ) {
+    val watchKey = java.util.UUID.nameUUIDFromBytes(
+      (listOf(term, label, phase) + keys).joinToString("\u0000").toByteArray()).toString()
     fun detailUrl(): String? {
       if (keys.size != 3 || !keys.all { it.matches(Regex("[a-zA-Z0-9_-]{1,60}")) }) return null
       return UniversityEndpoints.ORIGIN + "/njlgdx/xk/getXkInfo?jx0502zbid=" + keys[0] + "&jx0502id=" + keys[1] + "&xklb=" + keys[2]
@@ -19,7 +21,7 @@ internal object EnrollmentEntry {
     val name: String, val code: String, val sequence: String, val teacher: String,
     val credits: String, val kind: String, val group: String,
     val weeks: String, val times: String, val rooms: String, val meetings: List<TimetableCourse>,
-    val schoolId: String
+    val schoolId: String, val seats: Int?
   ) {
     fun matches(other: Offering) = code == other.code && name == other.name &&
       teacher == other.teacher && times == other.times && weeks == other.weeks && rooms == other.rooms
@@ -51,6 +53,18 @@ internal object EnrollmentEntry {
 
   private fun script(document: Document) = document.select("script:not([src])")
     .map { it.data() }.filter { "xkkcData" in it || "yxkcData" in it }.joinToString("\n")
+
+  // Both branches write tmpKc[5]. Resolve only this literal, numeric school template.
+  // Android ICU requires literal closing braces to be escaped. Batch pages have no seat data.
+  private const val SEAT_BRANCH = """\{\s*(tmpKc\s*\[5\]\s*=\s*["']?-?\d+["']?\s*;)\s*\}"""
+  private val seatChoice by lazy {
+    Regex("""if\s*\(\s*["'](\d+)["']\s*(==|!=)\s*["'](\d+)["']\s*\)\s*$SEAT_BRANCH\s*else\s*$SEAT_BRANCH""")
+  }
+
+  private fun resolveSeats(source: String) = seatChoice.replace(source) {
+    val (left, operator, right, yes, no) = it.destructured
+    if ((left == right) == (operator == "==")) yes else no
+  }
 
   private fun rows(source: String, consume: (Boolean, Map<Int, String>) -> Unit) {
     var fields = mutableMapOf<Int, String>()
@@ -117,15 +131,18 @@ internal object EnrollmentEntry {
     val source = script(document)
     val selected = mutableListOf<Offering>()
     val available = mutableListOf<Offering>()
-    rows(source) { enrolled, fields ->
+    // Only interpret the number when the page identifies it as remaining seats.
+    val hasSeats = "余量" in header || "剩余名额" in header ||
+      source.lineSequence().any { "tmpKc[5]" in it && "余量" in it && "trHtml" in it }
+    rows(resolveSeats(source)) { enrolled, fields ->
       val target = if (enrolled) selected else available
-      target.add(offering(fields, enrolled))
+      target.add(offering(fields, enrolled, hasSeats))
     }
     check(selected.isNotEmpty() || available.isNotEmpty()) { "该批次未返回可识别的课程记录" }
     return Courses(available, selected)
   }
 
-  private fun offering(fields: Map<Int, String>, selected: Boolean): Offering {
+  private fun offering(fields: Map<Int, String>, selected: Boolean, hasSeats: Boolean): Offering {
     fun text(index: Int): String {
       val value = fields[index].orEmpty()
       return if ('<' in value || '&' in value) Jsoup.parseBodyFragment(value).text() else value
@@ -163,6 +180,7 @@ internal object EnrollmentEntry {
     }
     return Offering(name, code, sequence, teacher, credits, kind, if (selected) "" else text(19),
       weeks.joinToString("\n"), times.joinToString("\n"), rooms.joinToString("\n"), meetings,
-      fields[if (selected) 0 else 11].orEmpty())
+      fields[if (selected) 0 else 11].orEmpty(),
+      if (selected || !hasSeats) null else text(5).toIntOrNull()?.takeIf { it >= 0 })
   }
 }

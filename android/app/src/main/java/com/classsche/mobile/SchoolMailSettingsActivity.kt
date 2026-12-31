@@ -40,7 +40,7 @@ class SchoolMailSettingsActivity:AppCompatActivity(){
         render()
       }
     }.apply{tag="mailUpdateInterval"})
-    content.addView(paragraph("自动检查收件箱，有新邮件时更新红点。系统省电或网络不稳定时可能晚一些，也可以在邮件页手动刷新。"))
+    content.addView(paragraph("自动检查间隔随机浮动 ±20%，有新邮件时更新红点。系统省电或网络不稳定时可能晚一些，也可以在邮件页手动刷新。"))
     val toggle=MaterialSwitch(this).apply{
       text="新邮件通知";textSize=14f;tag="mailNotificationSwitch";isChecked=SchoolMailPolling.notificationsEnabled(this@SchoolMailSettingsActivity)
       thumbTintList=ContextCompat.getColorStateList(context,R.color.mail_notification_thumb)

@@ -9,6 +9,7 @@ object ScoreSyncSettings {
   private const val PREF_MODE = "score_sync_mode"
   private const val PREF_INTERVAL_HOURS = "score_sync_interval_hours"
   private const val PREF_LAST_ATTEMPT = "score_sync_last_attempt"
+  private const val PREF_DELAY = "score_sync_attempt_delay"
   private const val PREF_AUTH_FAILURE = "score_sync_auth_failure"
   private val ALLOWED_INTERVAL_HOURS = intArrayOf(1, 2, 5, 12, 24)
 
@@ -56,6 +57,7 @@ object ScoreSyncSettings {
       .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
       .edit()
       .putInt(PREF_INTERVAL_HOURS, normalized)
+      .putLong(PREF_DELAY, IntervalJitter.next(normalized * 3_600_000L))
       .apply()
   }
 
@@ -63,12 +65,16 @@ object ScoreSyncSettings {
 
   fun remainingDelayMillis(context: Context): Long {
     val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    return ScoreSyncTiming.remainingDelayMillis(prefs.getLong(PREF_LAST_ATTEMPT, 0L), System.currentTimeMillis(), read(context).intervalMillis)
+    val interval = read(context).intervalMillis
+    return ScoreSyncTiming.remainingDelayMillis(prefs.getLong(PREF_LAST_ATTEMPT, 0L), System.currentTimeMillis(),
+      prefs.getLong(PREF_DELAY, interval))
   }
 
   fun recordAttempt(context: Context) {
     context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-      .putLong(PREF_LAST_ATTEMPT, System.currentTimeMillis()).commit()
+      .putLong(PREF_LAST_ATTEMPT, System.currentTimeMillis())
+      .putLong(PREF_DELAY, IntervalJitter.next(read(context).intervalMillis)).commit()
+    HeadlessScoreSyncScheduler.scheduleNext(context)
   }
 
   fun authenticationFailure(context: Context): String? = context.applicationContext

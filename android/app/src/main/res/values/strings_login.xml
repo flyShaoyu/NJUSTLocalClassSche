@@ -123,6 +123,7 @@
     <string name="log_viewer_hint">这里会保存最近的抓取、解析、更新与错误日志，内容按时间倒序追加。</string>
     <string name="log_filter_hint">输入关键字筛选日志，如 TIMETABLE、SCORE、FAIL</string>
     <string name="log_copy_button">复制</string>
+    <string name="log_copy_tail">复制末尾 %1$d 字</string>
     <string name="log_clear_button">清空</string>
     <string name="log_empty_hint">暂无日志</string>
     <string name="log_filter_empty_hint">没有匹配当前筛选条件的日志</string>

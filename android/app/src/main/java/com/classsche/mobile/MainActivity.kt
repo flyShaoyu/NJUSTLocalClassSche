@@ -838,7 +838,10 @@ class MainActivity : AppCompatActivity() {
               legacyLoginRedirectAttempted = false
               ScoreSyncSettings.clearAuthenticationFailure(this@MainActivity)
               // A QR login can switch accounts without changing the saved username.
-              if (qrLoginActive) EnrollmentPreviewCache(noBackupFilesDir, "").clear()
+              if (qrLoginActive) {
+                EnrollmentPreviewCache(noBackupFilesDir, "").clear()
+                EnrollmentWatch.reset(this@MainActivity)
+              }
               qrLoginController?.complete()
               CookieManager.getInstance().flush()
               if (loginSubmitted) saveCredentials()

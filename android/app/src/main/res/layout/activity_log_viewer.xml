@@ -80,8 +80,20 @@
                     android:orientation="horizontal">
 
                     <com.google.android.material.button.MaterialButton
+                        android:id="@+id/copyTailButton"
+                        style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:layout_width="0dp"
+                        android:layout_weight="1"
+                        android:layout_height="wrap_content"
+                        android:layout_marginEnd="6dp"
+                        android:minWidth="0dp"
+                        android:paddingHorizontal="4dp" />
+
+                    <com.google.android.material.button.MaterialButton
                         android:id="@+id/copyLogsButton"
                         style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:minWidth="54dp"
+                        android:paddingHorizontal="8dp"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:text="@string/log_copy_button" />
@@ -89,6 +101,8 @@
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/clearLogsButton"
                         style="@style/Widget.Material3.Button.OutlinedButton"
+                        android:minWidth="54dp"
+                        android:paddingHorizontal="8dp"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="10dp"

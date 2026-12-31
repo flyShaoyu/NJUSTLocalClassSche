@@ -14,10 +14,15 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 
+internal fun loadEnrollmentPage(view: WebView, url: String) {
+  view.loadUrl(url, mapOf("Referer" to UniversityEndpoints.COURSE_ENROLLMENT))
+}
+
 /** Dedicated school WebView. No bridge, guessed submission URLs, or automatic form replay. */
 internal class EnrollmentDialog(
   private val activity: AppCompatActivity,
   private val action: CampusDataClient.SchoolAction,
+  private val load: (WebView, String) -> Unit = ::loadEnrollmentPage,
   private val closed: (Boolean) -> Unit
 ) {
   private val item = action.item
@@ -36,7 +41,60 @@ internal class EnrollmentDialog(
   private val dialog = AlertDialog.Builder(activity).setTitle(label + " · " + item.name)
     .setNegativeButton("取消", null).setPositiveButton("确认" + label, null).create()
   private var started = false
-  private var popup: WebView? = null
+  private var checking = false
+  private var announced = false
+  private val timer = android.os.Handler(android.os.Looper.getMainLooper())
+  private fun waiting(value: Boolean) {
+    checking = value
+    dialog.setCancelable(!value)
+    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)?.apply {
+      isEnabled = !value
+      text = if (value) "等待教务响应" else "关闭并核对"
+    }
+  }
+
+  private fun complete(message: String) {
+    if (!dialog.isShowing) return
+    timer.removeCallbacksAndMessages(null)
+    waiting(false)
+    status.text = message
+  }
+
+  private fun probe(deadline: Long) {
+    if (!checking || !dialog.isShowing) return
+    if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+      complete("教务响应超时，结果未知。请关闭并核对已选列表，避免重复提交。")
+      return
+    }
+    main.evaluateJavascript(EnrollmentResponse.PROBE) { raw ->
+      if (!checking || !dialog.isShowing) return@evaluateJavascript
+      val state = raw.trim('"')
+      when (state) {
+        "idle" -> {
+          if (confirmed) return@evaluateJavascript complete("未检测到提交，请在教务网站核对。")
+          main.evaluateJavascript("($confirmScript)($pattern)") { result ->
+            if (checking && dialog.isShowing) {
+              when (result.trim('"')) {
+                "confirmed" -> { confirmed = true; timer.postDelayed({ probe(deadline) }, 350) }
+                "none" -> timer.postDelayed({ probe(deadline) }, 350)
+                else -> complete("出现额外选项，请在教务网站核对并处理。")
+              }
+            }
+          }
+        }
+        "pending" -> {
+          status.text = "已确认，正在等待教务系统返回结果…"
+          timer.postDelayed({ probe(deadline) }, 350)
+        }
+        "accepted" -> complete("教务已接受请求，请关闭并核对已选列表。")
+        "reloaded" -> complete("教务页面已刷新，请关闭并核对已选列表。")
+        else -> complete(EnrollmentResponse.reason(state) ?: "无法确认结果，请核对已选列表。")
+      }
+    }
+  }
+  private var confirmed = false
+  private val pattern = JSONObject.quote(EnrollmentAutomation.confirmationPattern(action.drop))
+  private val confirmScript = activity.resources.openRawResource(R.raw.enrollment_confirm).bufferedReader().use { it.readText() }
   private val script = activity.resources.openRawResource(R.raw.enrollment_target).bufferedReader().use { it.readText() }
   private val main = browser()
   private fun dp(n: Int) = (activity.resources.displayMetrics.density * n).toInt()
@@ -59,9 +117,9 @@ internal class EnrollmentDialog(
     frame.visibility = View.INVISIBLE
     dialog.setView(content)
     dialog.setOnDismissListener {
+      timer.removeCallbacksAndMessages(null)
       main.stopLoading()
       frame.removeAllViews()
-      popup?.destroy()
       main.destroy()
       closed(started)
     }
@@ -75,22 +133,20 @@ internal class EnrollmentDialog(
         started = true
         visibility = View.GONE
         warning.visibility = View.GONE
-        frame.layoutParams = frame.layoutParams.apply {
-          height = (activity.resources.displayMetrics.heightPixels * .48).toInt()
-        }
-        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).text = "关闭并核对"
-        status.text = "请按教务页面提示操作，结束后关闭并核对结果。"
+        waiting(true)
+        status.text = "正在提交，请稍候…"
         frame.post { evaluate(true) }
       }
     }
-    main.loadUrl(action.url, mapOf("Referer" to UniversityEndpoints.COURSE_ENROLLMENT))
+    load(main, action.url)
   }
 
   fun dismiss() = dialog.dismiss()
 
   private fun evaluate(activate: Boolean) {
-    if (!dialog.isShowing || main.url != action.url) return
-    val args = listOf(JSONObject.quote(item.schoolId), JSONObject.quote(item.code), action.drop, activate)
+    if (!dialog.isShowing) return
+    if (main.url != action.url) return complete("页面已跳转，请重新读取批次。")
+    val args = listOf(JSONObject.quote(item.schoolId), JSONObject.quote(item.code), action.drop, activate, pattern)
     main.evaluateJavascript("($script)(" + args.joinToString(",") + ")") { raw ->
       if (!dialog.isShowing || main.url != action.url || started != activate) return@evaluateJavascript
       val result = runCatching { JSONArray("[$raw]").optString(0) }.getOrDefault("")
@@ -100,14 +156,18 @@ internal class EnrollmentDialog(
           status.text = if (action.drop) "" else "请核对课程和上课时间。确认后将调用校方选课按钮。"
           dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = true
         }
-        "opened" -> frame.visibility = View.VISIBLE
-        else -> status.text = result.takeIf { it.isNotBlank() && it != "null" } ?: "未能核对校方页面，请关闭并检查已选列表"
+        "unknown", "redirect" -> complete(EnrollmentResponse.reason(result).orEmpty())
+        "confirmed", "opened" -> if (!announced && checking) {
+          confirmed = result == "confirmed"
+          probe(android.os.SystemClock.elapsedRealtime() + UniversityEndpoints.READ_TIMEOUT_MS)
+        }
+        else -> complete(result.takeIf { it.isNotBlank() && it != "null" } ?: "未能核对校方页面，请关闭并检查已选列表")
       }
     }
   }
 
   @SuppressLint("SetJavaScriptEnabled")
-  private fun browser(child: Boolean = false): WebView = WebView(activity).apply {
+  private fun browser(): WebView = WebView(activity).apply {
     settings.apply {
       javaScriptEnabled = true
       domStorageEnabled = true
@@ -119,7 +179,7 @@ internal class EnrollmentDialog(
       builtInZoomControls = true
       displayZoomControls = false
       setSupportMultipleWindows(true)
-      javaScriptCanOpenWindowsAutomatically = !child
+      javaScriptCanOpenWindowsAutomatically = false
     }
     webViewClient = object : WebViewClient() {
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -127,41 +187,42 @@ internal class EnrollmentDialog(
         return uri.scheme != "https" || uri.host != "bkjw.njust.edu.cn" || uri.port !in listOf(-1,443)
       }
       override fun onPageStarted(view: WebView, url: String, icon: android.graphics.Bitmap?) {
-        if (!child) {
-          dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
-          frame.visibility = View.INVISIBLE
-        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = false
       }
       override fun onPageFinished(view: WebView, url: String) {
-        if (!dialog.isShowing || child) return
+        if (!dialog.isShowing) return
         when {
-          started -> status.text = "教务页面已刷新，请关闭并核对已选列表。"
+          started && announced -> Unit
+          started -> complete(if (url != action.url) "教务页面已跳转，请检查登录和选课时间。" else "教务页面已刷新，请关闭并核对已选列表。")
           url != action.url -> status.text = "教务页面已跳转，请检查登录和选课时间。"
           else -> evaluate(false)
         }
       }
       override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-        if (request.isForMainFrame) status.text = "教务页面加载失败，" + error.description
+        if (request.isForMainFrame) complete("教务页面加载失败，" + error.description)
       }
       override fun onFormResubmission(view: WebView, dontResend: Message, resend: Message) = dontResend.sendToTarget()
     }
-    // Android handles alert, confirm and prompt. Preserve window.opener for school option windows.
     webChromeClient = object : WebChromeClient() {
-      override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
-        if (child || !started || popup != null || !dialog.isShowing) return false
-        val window = browser(true)
-        popup = window
-        frame.addView(window)
-        frame.visibility = View.VISIBLE
-        (resultMsg.obj as WebView.WebViewTransport).webView = window
-        resultMsg.sendToTarget()
+      override fun onJsAlert(view: WebView, url: String, message: String, result: JsResult): Boolean {
+        if (!started || view.url != action.url || !dialog.isShowing) { result.cancel(); return true }
+        announced = true
+        complete("教务提示 · " + message.take(180) + "\n请关闭并核对已选列表。")
+        result.confirm()
         return true
       }
-      override fun onCloseWindow(window: WebView) {
-        if (popup !== window) return
-        popup = null
-        frame.removeView(window)
-        window.destroy()
+      // Only the single ordinary prompt in the validated click is handled by enrollment_target.
+      override fun onJsConfirm(view: WebView, url: String, message: String, result: JsResult): Boolean {
+        result.cancel()
+        complete("遇到额外确认，请在教务网站核对并处理。")
+        return true
+      }
+      override fun onJsPrompt(view: WebView, url: String, message: String, defaultValue: String?, result: JsPromptResult): Boolean =
+        onJsConfirm(view, url, message, result)
+
+      override fun onCreateWindow(view: WebView, isDialog: Boolean, isUserGesture: Boolean, resultMsg: Message): Boolean {
+        complete("校方要求打开新窗口，请在教务网站核对并处理。")
+        return false
       }
     }
   }

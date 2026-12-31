@@ -44,7 +44,11 @@ class CampusToolsActivity : AppCompatActivity() {
   private val timetableOnly get() = page == "teacher" || page == CourseEnrollmentFeature.PREVIEW
   private val client by lazy {
     CampusDataClient(logger = { scope, state, message -> AppDebugLog.append(this, scope, state, message) },
-      previewCache = if (page == CourseEnrollmentFeature.PAGE) previewCache else null)
+      previewCache = if (page == CourseEnrollmentFeature.PAGE) previewCache else null,
+      onEnrollmentRead = { batch, courses ->
+        runCatching { EnrollmentWatch.observe(this, batch, courses) }
+          .onFailure { AppDebugLog.append(this, "ENROLLMENT", "FAIL", "余量任务更新失败") }
+      })
   }
 
   @SuppressLint("SetJavaScriptEnabled")
@@ -134,7 +138,7 @@ class CampusToolsActivity : AppCompatActivity() {
     } else if (page == "teacher") loadTeacher() else {
       binding.toolsWebView.addJavascriptInterface(Bridge(), "CampusBridge")
       val updated = ResourceUpdateStore.readText(this, "campus-tools.html")
-      val html = updated?.takeIf { it.contains("campus-typography-v9") && it.contains("native-start-v2") && (page!="evaluation" || it.contains("evaluation-submit-v1")) && (page!="toolbox" || it.contains("toolbox-network-login-v1")) && (page!=CourseEnrollmentFeature.PAGE || it.contains("enrollment-catalog-v5")) }
+      val html = updated?.takeIf { it.contains("campus-typography-v9") && it.contains("native-start-v2") && (page!="evaluation" || it.contains("evaluation-submit-v1")) && (page!="toolbox" || it.contains("toolbox-network-login-v1")) && (page!=CourseEnrollmentFeature.PAGE || it.contains("enrollment-catalog-v8")) }
         ?: runCatching { assets.open("campus-tools.html").bufferedReader().use { it.readText() } }.getOrNull()
       if (html.isNullOrBlank()) message("页面资源缺失，请重新安装完整安装包") else {
         val pageHtml=if(page==CourseEnrollmentFeature.PAGE)GeneralEducationCatalogStore.inject(this,html) else html
@@ -164,7 +168,12 @@ class CampusToolsActivity : AppCompatActivity() {
     val today = LocalDate.now()
     val semesters = (listOf(semester) + TimetableSemesterStore.readCatalog(this).availableSemesters).distinct()
     return JSONObject().put("page", page).put("semester", semester).put("semesters", JSONArray(semesters))
-      .put("enrollment",CourseEnrollmentFeature.status())
+      .put("enrollment", CourseEnrollmentFeature.status().apply {
+        if (page == CourseEnrollmentFeature.PAGE) {
+          put("watch", EnrollmentWatch.status(this@CampusToolsActivity))
+          put("openTasks", intent.getBooleanExtra(EnrollmentWatch.OPEN_TASKS, false))
+        }
+      })
       .put("today", today.toString()).put("weekday", today.dayOfWeek.value)
       .put("week1Monday", calendar.week1Monday?.toString().orEmpty())
       .put("week", (TimetableSemesterStore.weekForDate(calendar, today) ?: 1).coerceIn(1, 30))
@@ -196,6 +205,8 @@ class CampusToolsActivity : AppCompatActivity() {
     @JavascriptInterface fun setSection(section: String) = runOnUiThread {
       if (!localPage()) return@runOnUiThread
       val title = when (page to section) {
+        CourseEnrollmentFeature.PAGE to "watch" -> "抢课"
+        CourseEnrollmentFeature.PAGE to "list" -> CourseEnrollmentFeature.TITLE
         "schedule" to "list" -> "添加日程"
         "schedule" to "new" -> "新建日程"
         "schedule" to "edit" -> "编辑日程"
@@ -208,6 +219,7 @@ class CampusToolsActivity : AppCompatActivity() {
         else -> return@runOnUiThread
       }
       binding.toolbar.title = title
+      if (page == CourseEnrollmentFeature.PAGE) binding.toolbar.menu.getItem(0).isVisible = section != "watch"
     }
     @JavascriptInterface fun reviewSection(index: Int, drop: Boolean, row: Int, key: String) = runOnUiThread {
       if (!localPage() || page != CourseEnrollmentFeature.PAGE || preparingAction || schoolDialog != null ||
@@ -220,13 +232,16 @@ class CampusToolsActivity : AppCompatActivity() {
           if (!localPage()) return@ready
           runCatching {
             val action = result.getOrThrow()
+            check(EnrollmentWatch.beginManual()) { "正在执行选课任务，请稍后再试" }
             schoolDialog = EnrollmentDialog(this@CampusToolsActivity, action) { refresh ->
+              EnrollmentWatch.endManual()
               schoolDialog = null
               if (refresh && !isChangingConfigurations && localPage()) binding.toolsWebView.evaluateJavascript(
                 "window.refreshEnrollment && window.refreshEnrollment($index,$drop," + quote(key) + ")", null)
             }
             schoolDialog?.show()
           }.onFailure {
+            if (schoolDialog != null) EnrollmentWatch.endManual()
             schoolDialog = null
             android.widget.Toast.makeText(this@CampusToolsActivity, it.message ?: "无法打开教务页面", android.widget.Toast.LENGTH_LONG).show()
           }
@@ -245,7 +260,7 @@ class CampusToolsActivity : AppCompatActivity() {
           reply(id, CourseEnrollmentFeature.unavailable())
           return@runOnUiThread
         }
-        if(action.startsWith("enrollment.") && !(page==CourseEnrollmentFeature.PAGE && action in CourseEnrollmentFeature.readActions)) {
+        if(action.startsWith("enrollment.") && !(page==CourseEnrollmentFeature.PAGE && action in CourseEnrollmentFeature.localActions)) {
           val result=if(action=="enrollment.status")JSONObject().put("ok",true).put("data",CourseEnrollmentFeature.status()) else CourseEnrollmentFeature.unavailable()
           reply(id,result); return@runOnUiThread
         }
@@ -265,6 +280,8 @@ class CampusToolsActivity : AppCompatActivity() {
               "bootstrap" -> bootstrap()
               "enrollment.batches" -> client.enrollmentBatches()
               "enrollment.courses" -> client.enrollmentCourses(input.getInt("index"), input.optBoolean("refresh"))
+                .put("watch", EnrollmentWatch.status(this@CampusToolsActivity))
+              "enrollment.watch" -> EnrollmentWatch.edit(this@CampusToolsActivity, client, input)
               "enrollment.preview" -> {
                 val snapshot = previewCache.read(input.optString("term"))
                   ?: error("暂无已选课表缓存，请先读取有上课时间的选课批次")
@@ -338,6 +355,7 @@ class CampusToolsActivity : AppCompatActivity() {
               "enrollment" -> when (action) {
                 "enrollment.courses" -> "读取批次课程"
                 "enrollment.preview" -> "预览已选课表"
+                "enrollment.watch" -> "抢课任务"
                 else -> "选课批次查询"
               }
               else -> "加载页面"

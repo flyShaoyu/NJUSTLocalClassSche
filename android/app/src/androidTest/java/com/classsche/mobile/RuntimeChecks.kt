@@ -20,6 +20,8 @@ class RuntimeChecks : Instrumentation() {
   override fun onCreate(arguments: Bundle?) { super.onCreate(arguments); phase = arguments?.getString("phase") ?: "all"; start() }
   override fun onStart() {
     try {
+      if (phase == "enrollmentEntry" || phase == "enrollmentRead") enrollmentCatalogue(entryOnly = true)
+      else if (phase == "enrollmentPopup") enrollmentPopup() else
       when (phase) { "courseCountdown" -> CourseCountdownChecks.run(targetContext, ::report); "uiStyle" -> uiStyle(); "mailNotifications" -> mailNotifications(); "schoolMailSendTest" -> schoolMailSendTest(); "schoolMailReal" -> schoolMailReal(); "schoolMailTls" -> schoolMailTls(); "schoolMail" -> {SchoolMailChecks.run(targetContext,::report);schoolMailUi()}; "libraryCredentials" -> libraryCredentials(); "examExpansion" -> examExpansion(); "homeToolbar" -> homeToolbar(); "refinement" -> refinement(); "roomsMulti" -> roomsMulti(); "libraryNativeForm" -> libraryNativeForm(); "libraryReal" -> libraryReal(); "libraryAccount" -> libraryAccount(); "libraryNew" -> libraryNew(); "creditDrag" -> creditDrag(); "presentation" -> presentation(); "enrollment" -> enrollmentCatalogue(); "evaluation" -> evaluationOffline(); "cookies" -> cookieDiagnostics(); "loanCookie" -> loanCookie(); "queries" -> queries(); "catalog" -> catalog(); "interactions" -> interactions(); else -> localPages() }
       finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Runtime checks passed: $phase\n") })
     } catch (error: Throwable) {
@@ -1047,8 +1049,60 @@ class RuntimeChecks : Instrumentation() {
   }
 
   /** Local catalogue, real navigation and the production submit gate; no school requests. */
-  private fun enrollmentCatalogue() {
-    check(CourseEnrollmentFeature.browseEnabled && !CourseEnrollmentFeature.enabled)
+  private fun enrollmentPopup() {
+    val activity=launch(CampusToolsActivity::class.java){putExtra(CampusToolsActivity.EXTRA_PAGE,"toolbox")}
+    try { EnrollmentPopupChecks(this,activity as CampusToolsActivity,::report).run() }
+    finally { ui { activity.finish() } }
+  }
+
+  private fun verifySeatBranches() {
+    // Run on Android ICU as well as desktop Java. An invalid pattern used to crash the first batch read.
+    fun seats(left: Int): Int? {
+      val html = """
+        <table id="tbKxkc"><tr><th>课程名称 周次 时间 地点 余量</th></tr></table>
+        <table id="tbYxkc"><tr><th>课程名称</th></tr></table>
+        <script>
+        var tmpKc = Array();
+        tmpKc[1] = "测试课";
+        if("$left"=="0"){
+          tmpKc[5] = 60;
+        }else{
+          tmpKc[5] = "0";
+        }
+        tmpKc[12] = "DEMO";
+        xkkcData[0] = tmpKc;
+        </script>
+      """.trimIndent()
+      return EnrollmentEntry.courses(org.jsoup.Jsoup.parse(html)).available.single().seats
+    }
+    check(seats(0) == 60 && seats(1) == 0)
+    report("Android course parser passed: both seat branches")
+  }
+
+  /** Opt-in read-only device test. Only the real batch and course list buttons are used. */
+  private fun verifyEnrollmentRead(view: WebView) {
+    val read = "document.getElementById('readEntry')"
+    val done = "!$read.disabled && !document.getElementById('batch').disabled"
+    waitJs(view, done, 110000)
+    val prompt = js(view, "$read.textContent")
+    check(prompt in listOf("\"读取教务\"", "\"刷新\"")) { "Unexpected batch state: $prompt" }
+    js(view, "$read.click()")
+    waitJs(view, done, 110000)
+    check(js(view,"document.querySelectorAll('#batch option').length > 1") == "true") {
+      "No active batches or request failed"
+    }
+    waitJs(view,"document.querySelectorAll('#batchDetail [data-group]').length === 2")
+    val count = js(view,"document.querySelectorAll('#batch option').length-1")
+    val counts = js(view,"Array.from(document.querySelectorAll('#batchDetail [data-group]'),x=>x.textContent.replace(/[^0-9]/g,''))")
+    report("Read button passed: batches=$count, available/selected=$counts")
+    js(view,"document.querySelector('#batchDetail [data-group=selected]').click()")
+    waitJs(view,"document.querySelector('#batchDetail [data-group=selected]').getAttribute('aria-pressed') === 'true'")
+    js(view,"document.querySelector('#batchDetail [data-group=available]').click()")
+    waitJs(view,"document.querySelector('#batchDetail [data-group=available]').getAttribute('aria-pressed') === 'true'")
+  }
+
+  private fun enrollmentCatalogue(entryOnly: Boolean = false) {
+    check(CourseEnrollmentFeature.browseEnabled && !CourseEnrollmentFeature.status().getBoolean("submissionEnabled"))
     val hub=launch(CampusToolsActivity::class.java){putExtra(CampusToolsActivity.EXTRA_PAGE,"toolbox")}
     val hubView=ui { hub.findViewById<WebView>(R.id.toolsWebView) }
     waitJs(hubView,"!!document.querySelector('[data-open-tool=enrollment]')")
@@ -1058,13 +1112,26 @@ class RuntimeChecks : Instrumentation() {
     removeMonitor(monitor)
     val view=ui { activity.findViewById<WebView>(R.id.toolsWebView) }
     waitJs(view,"!!document.getElementById('enrollmentKeyword') && enrollmentItems.length > 0")
+    // Exercise the actual bootstrap and task class on ART, not just the separate school dialog.
+    waitJs(view,"document.getElementById('watchList')?.hidden === false && Array.isArray(meta.enrollment.watch.items)")
+    js(view,"document.getElementById('watchList').click()")
+    waitJs(view,"!!document.querySelector('.watch-sheet [data-op=close]')")
+    js(view,"document.querySelector('.watch-sheet [data-op=close]').click()")
+    EnrollmentWatch.poll(targetContext) { false } // always cancelled before network or persistence
+    report("Enrollment entry passed: toolbox, catalogue, task sheet and cancelled poll")
+    verifySeatBranches()
+    if (phase == "enrollmentRead") verifyEnrollmentRead(view)
+    if (entryOnly) {
+      ui { activity.finish(); hub.finish() }
+      return
+    }
     val cached=GeneralEducationCatalogStore.read(targetContext)
     if(cached!=null)check(js(view,"generalCatalog.sourceSha256")==org.json.JSONObject.quote(cached.getString("sourceSha256"))) { "Mobile catalogue cache was not injected" }
     js(view,"document.getElementById('enrollmentKeyword').value='００００００１１';document.getElementById('enrollmentKeyword').dispatchEvent(new Event('input'))")
     waitJs(view,"enrollmentMatches.length === 1 && document.querySelector('.enrollment-course h3').textContent === '坦克学'")
     js(view,"document.getElementById('clearEnrollment').click();document.getElementById('enrollmentCategory').value='经济社会类（四史）';document.getElementById('enrollmentCategory').dispatchEvent(new Event('change'))")
     waitJs(view,"enrollmentMatches.length === 10")
-    check(js(view,"document.querySelectorAll('.enrollment-course button:not(:disabled)').length === 0")=="true")
+    check(js(view,"document.querySelectorAll('.enrollment-course [data-operation]').length === 0")=="true")
     js(view,"window.enrollmentGate='waiting';void request('enrollment.submit',{courseCode:'00000011'}).then(()=>window.enrollmentGate='unexpected-success').catch(error=>window.enrollmentGate=error.code)")
     waitJs(view,"window.enrollmentGate === 'FEATURE_DISABLED'")
     report("Enrollment catalogue passed: hub navigation, shared mobile cache, full-width code search, category filter; real enrollment gate rejects submit; zero school requests")

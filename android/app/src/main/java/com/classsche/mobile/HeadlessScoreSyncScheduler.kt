@@ -22,7 +22,7 @@ object HeadlessScoreSyncScheduler {
       return
     }
     val remaining = ScoreSyncSettings.remainingDelayMillis(appContext)
-    val delayMillis = (requestedDelayMillis ?: remaining.takeIf { it > 0L } ?: settings.intervalMillis).coerceAtLeast(60_000L)
+    val delayMillis = (requestedDelayMillis ?: remaining.takeIf { it > 0L } ?: IntervalJitter.next(settings.intervalMillis)).coerceAtLeast(60_000L)
     val triggerAtMillis = System.currentTimeMillis() + delayMillis
     val alarmManager = appContext.getSystemService(AlarmManager::class.java)
     val pendingIntent = buildPendingIntent(appContext)

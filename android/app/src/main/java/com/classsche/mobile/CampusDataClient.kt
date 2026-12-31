@@ -1,5 +1,6 @@
 package com.classsche.mobile
 
+import com.classsche.mobile.EnrollmentWatchPolicy.sectionKey
 import org.json.JSONArray
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -19,7 +20,8 @@ internal class CampusLoginRequired(message: String) : IllegalStateException(mess
 internal class CampusDataClient(
   private val logger: (String, String, String) -> Unit,
   private val cookies: LoginCookieStore = WebViewLoginCookieStore,
-  private val previewCache: EnrollmentPreviewCache? = null
+  private val previewCache: EnrollmentPreviewCache? = null,
+  private val onEnrollmentRead: ((EnrollmentEntry.Batch, EnrollmentEntry.Courses) -> Unit)? = null
 ) {
   companion object {
     const val LIBRARY = "http://202.119.83.14:8080/uopac/"
@@ -34,32 +36,41 @@ internal class CampusDataClient(
   private var batches = emptyList<EnrollmentEntry.Batch>()
   private val enrollmentDetails = mutableMapOf<Int, EnrollmentEntry.Courses>()
 
-  fun enrollmentBatches(): JSONObject {
+  fun fetchBatches(): List<EnrollmentEntry.Batch> {
     val document = enrollmentPage(UniversityEndpoints.COURSE_ENROLLMENT, UniversityEndpoints.ORIGIN + "/njlgdx/framework/main.jsp")
-    batches = EnrollmentEntry.parse(document)
+    return EnrollmentEntry.parse(document)
+  }
+
+  fun enrollmentBatches(): JSONObject {
+    batches = fetchBatches()
     enrollmentDetails.clear()
     return JSONObject().put("batches", JSONArray().apply {
       batches.forEach { batch ->
         put(JSONObject().put("term", batch.term).put("label", batch.label).put("phase", batch.phase)
-          .put("start", batch.start).put("end", batch.end).put("canRead", batch.detailUrl() != null))
+          .put("watchKey", batch.watchKey).put("start", batch.start).put("end", batch.end).put("canRead", batch.detailUrl() != null))
       }
     })
   }
 
-  private fun sectionKey(term: String, item: EnrollmentEntry.Offering): String {
-    val section = item.schoolId.ifBlank {
-      listOf(item.sequence, item.teacher, item.weeks, item.times, item.rooms, item.group).joinToString("\u0000")
-    }
-    val key = listOf(term, item.code, section).joinToString("\u0000")
-    return java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
+  fun fetchCourses(batch: EnrollmentEntry.Batch): EnrollmentEntry.Courses {
+    val url = batch.detailUrl() ?: error("校方未提供可读取的批次详情")
+    return EnrollmentEntry.courses(enrollmentPage(url, UniversityEndpoints.COURSE_ENROLLMENT))
+  }
+
+  fun watchTarget(index: Int, key: String, automatic: Boolean = false): Triple<EnrollmentEntry.Batch, EnrollmentEntry.Courses, EnrollmentEntry.Offering> {
+    val batch = batches.getOrNull(index) ?: error("请重新读取批次")
+    val courses = enrollmentDetails[index] ?: error("请重新读取课程")
+    val target = courses.available.singleOrNull { sectionKey(batch.term, it) == key } ?: error("教学班已变化，请重新读取")
+    check((automatic || !courses.repeated(target)) && target.seats != null && target.schoolId.isNotBlank()) { "已选或余量未知，不能添加提醒" }
+    return Triple(batch, courses, target)
   }
 
   fun enrollmentCourses(index: Int, refresh: Boolean): JSONObject {
     val batch = batches.getOrNull(index) ?: error("请选择已读取的选课批次")
     if (refresh) enrollmentDetails.clear()
     val courses = enrollmentDetails.getOrPut(index) {
-      val url = batch.detailUrl() ?: error("校方未提供可读取的批次详情")
-      EnrollmentEntry.courses(enrollmentPage(url, UniversityEndpoints.COURSE_ENROLLMENT)).also { fresh ->
+      fetchCourses(batch).also { fresh ->
+        onEnrollmentRead?.invoke(batch, fresh)
         val meetings = fresh.selected.flatMap { it.meetings }
         if (meetings.isNotEmpty()) {
           runCatching { previewCache?.save(batch.term, TimetableRenderer.toJson(meetings)) }
@@ -72,6 +83,7 @@ internal class CampusDataClient(
         val section = courses.section(item, selected)
         put(JSONObject().put("courseName", item.name).put("courseCode", item.code)
           .put("sectionKey",sectionKey(batch.term, section))
+          .put("seats", item.seats ?: JSONObject.NULL)
           .put("repeated", !selected && courses.repeated(item))
           .put("canAct", section.schoolId.matches(Regex("[a-zA-Z0-9_-]{1,100}")))
           .put("teacher", item.teacher).put("group", item.group)
@@ -116,6 +128,10 @@ internal class CampusDataClient(
       cookies.receive(url, connection.headerFields.filterKeys { it != null })
       val doc = connection.inputStream.use { Jsoup.parse(it, null, url) }
       if (doc.selectFirst("input[type=password]") != null) throw CampusLoginRequired("教务登录已失效")
+      if (doc.selectFirst("input[name*=captcha], input[id*=captcha]") != null ||
+        listOf("请输入验证码", "图形动态码", "访问过于频繁", "操作过于频繁", "安全验证").any { it in doc.text() }) {
+        throw CampusLoginRequired("教务系统要求验证或限制了访问，请稍后手动检查")
+      }
       return doc
     } catch (error: java.net.SocketTimeoutException) {
       throw FailureDetails.requestTimeout(connection, started, error)

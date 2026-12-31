@@ -14,6 +14,10 @@ import androidx.core.widget.doAfterTextChanged
 import com.classsche.mobile.databinding.ActivityLogViewerBinding
 
 class LogViewerActivity : AppCompatActivity() {
+  private companion object {
+    // Conservative client compatibility estimate, independent of the full copy action.
+    const val CHAT_TAIL_LENGTH = 2_000 - 10
+  }
   private lateinit var binding: ActivityLogViewerBinding
   private var baseToolbarPaddingLeft = 0
   private var baseToolbarPaddingTop = 0
@@ -58,11 +62,17 @@ class LogViewerActivity : AppCompatActivity() {
     binding.logFilterInput.doAfterTextChanged {
       renderLogs()
     }
-    binding.copyLogsButton.setOnClickListener {
-      val logs = filteredLogs()
+    fun copy(logs: String) {
       val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
       clipboard.setPrimaryClip(ClipData.newPlainText("classsche-logs", logs))
       Toast.makeText(this, getString(R.string.log_copy_done), Toast.LENGTH_SHORT).show()
+    }
+    binding.copyLogsButton.setOnClickListener { copy(filteredLogs()) }
+    binding.copyTailButton.text = getString(R.string.log_copy_tail, CHAT_TAIL_LENGTH)
+    binding.copyTailButton.setOnClickListener {
+      val logs = filteredLogs()
+      val count = minOf(CHAT_TAIL_LENGTH, logs.codePointCount(0, logs.length))
+      copy(logs.substring(logs.offsetByCodePoints(logs.length, -count)))
     }
     binding.clearLogsButton.setOnClickListener {
       AppDebugLog.clear(this)

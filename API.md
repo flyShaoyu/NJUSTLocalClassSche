@@ -39,8 +39,12 @@
 - `enrollment.batches` 只读获取选课入口，返回 `batches`，每项包含学期、具体类别、阶段、起止时间和 `canRead`。
 - `enrollment.courses({index})` 按批次下标读取 `available` 和 `selected`。原生端校验批次参数，固定请求 `getXkInfo`，不接受页面传入的 URL。两张表的字段顺序不同，`meetings` 仅包含能确认周次、星期和节次的时段。
 - `enrollment.preview({term})` 打开本机上一次成功解析的已选课表，空学期表示使用最近记录。没有可用时段时保留旧记录。预览不请求教务，也不写入个人课表。
+- `enrollment.watch` 管理本机任务，支持 `list/add/auto/pause/resume/up/remove/limit`。添加时按批次下标 `index` 和教学班键 `id` 核对原生缓存，`limit` 为 0 表示学分不限。`add` 仅提醒，已有提醒不会自动转为选课。
+- `add` 和 `auto` 都要传北京时间 `start`、`end`（格式 `yyyy-MM-ddTHH:mm`，含开始、不含结束）。新版自动任务还需指定 `slot`（1～3）。执行时仅使用同学期同类别、当前唯一开放的批次，操作前再次核对教学班和时段。旧任务仍限于原批次。
+- `auto` 另需 `confirmed: true`、按优先级排列的 `targets` 教学班键数组（首项为 `id`）和 `source`（已选教学班键或空字符串）。后台每次只选一个目标，有原课才先退后选。每次操作通过独立教务窗口执行，重新读取已选列表核对。结果不明时暂停，不重发。换课分两步，无法保证原课名额。
+- 选课检查以 15 分钟为基准，邮件及成绩与考试同步采用各自设置的间隔，每轮随机浮动 ±20%。系统省电可能推迟实际执行。课前和考试提醒按固定时间触发。
 - 本地通识目录的星标按规范化后的完整课程名同步到通识批次。在线可单独取消某个教学班的同步星标，手动收藏的其他教学班不受影响。
-- `CampusBridge.reviewSection(index, drop, row, sectionKey)` 打开独立教务窗口。退课核对已选栏的校方按钮，可选栏没有对应班时突出提示无法重新选回的风险。用户确认后才触发对应按钮。关闭后用 `enrollment.courses` 的 `refresh: true` 重新核对，不重发操作。
+- `CampusBridge.reviewSection(index, drop, row, sectionKey)` 打开应用内确认框。退课核对已选栏的校方按钮，可选栏没有对应班时提示无法重新选回的风险。用户确认后通过隐藏的教务页面触发对应按钮，只自动确认匹配当前操作的普通提示。关闭后用 `enrollment.courses` 的 `refresh: true` 重新核对，不重发操作。
 
 仅 Android 的本地 `evaluation` 工具页可以调用以下桥接动作，远程学校网页不暴露此桥接：
 

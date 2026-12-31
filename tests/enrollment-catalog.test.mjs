@@ -8,6 +8,16 @@ import {ENROLLMENT_CATALOG_LOGIC} from '../dist/enrollment-catalog-ui.js';
 import {renderCampusToolsPage} from '../dist/campus-tools-ui.js';
 
 const logic=vm.runInNewContext(ENROLLMENT_CATALOG_LOGIC+';({buildEnrollmentCatalog,filterEnrollmentCatalog})');
+test('按实际节次匹配，跨筛选类别须同一排课记录满足条件',()=>{
+  const {enrollmentSlots,enrollmentRank}=vm.runInNewContext(ENROLLMENT_CATALOG_LOGIC+';({enrollmentSlots,enrollmentRank})');
+  const slots=enrollmentSlots({meetings:[{periods:'02-03节',weekday:'星期二',weeks:'1-5周'},{periods:'8-9节',weekday:'星期三',weeks:'6周'}]});
+  const course={slots,categories:[],credits:'2'};
+  const rank=options=>enrollmentRank(course,{category:[],credits:['1','2'],day:[],period:[],week:[],...options});
+  assert.equal(rank({period:['2-3','8-9']}),2);
+  assert.equal(rank({period:['2-3','8-10']}),1);
+  assert.equal(rank({period:['1-3']}),-1);
+  assert.equal(rank({period:['8-9'],week:['1']}),-1);
+});
 const clean=value=>JSON.parse(JSON.stringify(value));
 
 test('选课分类目录复用 742 行原表，按课程号去重、保留多分类并支持搜索筛选',()=>{
@@ -129,14 +139,19 @@ test('选课入口可打开分类页：搜索、筛选、分页、更正共享�
     assert.equal(await page.locator('#batch option:checked').innerText(),'必修课');
     await page.locator('#filterToggle').click();
     const chip=(field,id)=>page.locator('[data-field="'+field+'"][data-choice="'+id+'"]');
-    await chip('period',0).click();
+    await chip('period','1-2').click();
     assert.equal(await page.locator('.enrollment-course').count(),3);
-    await chip('period',1).click();
-    assert.equal(await page.locator('.enrollment-course').count(),1);
+    await chip('period','4-5').click();
+    assert.equal(await page.locator('.enrollment-course').count(),3);
+    assert.match(await page.locator('.batch-times').first().innerText(),/老师乙/);
+    await chip('week',1).click();
+    assert.equal(await page.locator('.enrollment-course').count(),3);
+    await chip('week',6).click();
+    assert.equal(await page.locator('.enrollment-course').count(),3);
+    assert.match(await page.locator('.batch-times').first().innerText(),/老师乙/);
+    await chip('period','4-5').click();
     await chip('week',1).click();
     assert.equal(await page.locator('.enrollment-course').count(),0);
-    await chip('week',6).click();
-    assert.equal(await page.locator('.enrollment-course').count(),1);
     await page.locator('#filterReset').click();
     assert.match(await page.locator('.batch-times').first().innerText(),/1-5周 星期三 1-2节 A101/);
     assert.equal(await page.locator('.enrollment-select').count(),0);
@@ -219,6 +234,109 @@ test('选课入口可打开分类页：搜索、筛选、分页、更正共享�
   }finally{await browser.close();}
 });
 
+test('创建自动换课计划、管理提醒、设置学分上限及通知定位均不立即提交',{timeout:40000},async()=>{
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage({viewport:{width:360,height:760}});
+    page.setDefaultTimeout(4000);
+    const errors=[];
+    page.on('pageerror',e=>errors.push(e.message));
+    page.on('dialog',d=>d.accept());
+    await page.route('**/*',route=>route.request().url()==='https://classsche.local/campus-tools/'
+      ?route.fulfill({body:renderCampusToolsPage(),contentType:'text/html; charset=utf-8'}):route.abort());
+    await page.addInitScript(()=>{
+      Date.now=()=>Date.parse('2027-01-01T09:00:00+08:00');
+      window.calls=[];window.actions=0;
+      const watch={notify:false,limit:0,items:[],automatic:true};
+      const batches=[{watchKey:'w',label:'专业选修课',phase:'一选',term:'2026-2027-2',canRead:true}];
+      const available=[0,1,2].map(i=>({courseName:'测试课',courseCode:'CODE',sectionKey:'key'+i,
+        teacher:'教师'+i,meetings:[],times:'待定',seats:[0,1,null][i],canAct:true}));
+      window.CampusBridge={
+        reviewSection(){window.actions++;},
+        request(id,action,raw){
+          const input=JSON.parse(raw);
+          window.calls.push(action);
+          let data;
+          if(action==='bootstrap')data={page:'enrollment',enrollment:{watch,manualActions:true,readOnlyEntry:true}};
+          else if(action==='enrollment.batches')data={batches};
+          else if(action==='enrollment.courses')data={available,selected:[{...available[0],courseName:'原课',courseCode:'OLD',sectionKey:'old'}],watch};
+          else if(action==='enrollment.watch'){
+            const task=watch.items.find(t=>t.id===input.id);
+            if(input.op==='auto')window.autoPlan=input;
+            if(input.op==='add')watch.items.push({id:input.id,batch:'w',code:'CODE',name:'测试课',label:'专业选修课',state:'waiting'});
+            if(input.op==='pause')task.state='paused';
+            if(input.op==='resume')task.state='waiting';
+            if(input.op==='limit')watch.limit=input.limit;
+            if(input.op==='up')watch.items.reverse();
+            if(input.op==='remove')watch.items=watch.items.filter(t=>t!==task);
+            data=watch;
+          }else throw Error(action);
+          setTimeout(()=>window.CampusCallbacks.receive(id,{ok:true,data:JSON.parse(JSON.stringify(data))}),1);
+        }
+      };
+    });
+    await page.goto('https://classsche.local/campus-tools/');
+    await page.evaluate(()=>window.CampusUI.start());
+    await page.locator('#readEntry').click();
+    await page.locator('.section-action').first().waitFor();
+    assert.equal(await page.locator('[data-remind],[data-auto]').count(),0);
+    await page.locator('#watchList').click();
+    await page.waitForFunction(()=>window.calls.includes('enrollment.watch'));
+    assert.equal(await page.locator('#root').isVisible(),false);
+    assert.equal(await page.locator('[data-remind]').count(),2);
+    assert.equal(await page.locator('[data-slot]').count(),3);
+    assert.equal(await page.locator('#planStart').inputValue(),'2027-01-05T09:30');
+    await page.locator('[data-plus="key0"]').click();
+    await page.locator('#findAlternative').fill('教师1');
+    await page.locator('[data-plus="key1"]').click();
+    await page.locator('#oldClass').selectOption('old');
+    assert.match(await page.locator('#swapRisk').innerText(),/原课.*两门/);
+    await page.locator('[data-slot="2"]').click();
+    assert.equal(await page.locator('#oldClass').inputValue(),'');
+    assert.equal(await page.locator('#priorities .plan-row').count(),0);
+    await page.locator('#periodPreset').selectOption('1');
+    assert.equal(await page.locator('#planEnd').inputValue(),'2027-01-21T16:00');
+    await page.locator('#periodPreset').selectOption('2');
+    assert.equal(await page.locator('#planEnd').inputValue(),'2027-03-10T11:00');
+    await page.locator('[data-slot="1"]').click();
+    assert.equal(await page.locator('#oldClass').inputValue(),'old');
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    await page.locator('[data-start]').click();
+    await page.getByText(/已保存列表 1/).waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.autoPlan),{op:'auto',index:0,id:'key0',source:'old',targets:['key0','key1'],confirmed:true,slot:1,start:'2027-01-05T09:30',end:'2027-01-08T16:00'});
+    assert.equal(await page.evaluate(()=>window.CampusUI.back()),true);
+    assert.match(await page.locator('.batch-times').last().innerText(),/余量未知/);
+    const op=name=>page.locator('[data-op="'+name+'"]').first().click();
+    await page.locator('#watchList').click();
+    await page.locator('[data-remind="key0"]').click();
+    await page.locator('.watch-task').waitFor();
+    assert.match(await page.locator('.watch-warning').first().innerText(),/通知已关闭/);
+    await op('pause');await page.locator('[data-op=resume]').waitFor();
+    await op('resume');await page.locator('[data-op=pause]').waitFor();
+    await page.locator('#creditLimit').fill('21.5');await op('limit');
+    await page.getByText(/学分上限已保存/).waitFor();
+    await page.locator('[data-remind="key1"]').click();
+    await page.locator('.watch-task[data-id=key1]').waitFor();
+    await op('up');
+    await page.locator('.watch-task[data-id=key1]:first-of-type').waitFor();
+    await op('close');
+    await page.evaluate(()=>{window.calls=[];meta.enrollment.openTasks=true;showEnrollment();});
+    await page.locator('.watch-task').first().waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.calls),['enrollment.watch']);
+    assert.equal(await page.locator('#creditLimit').inputValue(),'21.5');
+    await op('go');
+    await page.locator('.watch-focus').waitFor();
+    assert.match(await page.locator('.watch-focus').innerText(),/教师1/);
+    await page.locator('#watchList').click();
+    await op('remove');
+    await page.locator('.watch-task[data-id=key1]').waitFor({state:'detached'});
+    assert.equal(await page.locator('.watch-task').count(),1);
+    assert.equal(await page.evaluate(()=>window.actions),0);
+    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+    assert.deepEqual(errors,[]);
+  }finally{await browser.close();}
+});
+
 test('校方选退按钮必须精确匹配教学班，支持选项弹窗、取消和缺失左栏时的退课提示',async()=>{
   const source=await readFile('android/app/src/main/res/raw/enrollment_target.js','utf8');
   const browser=await chromium.launch({headless:true});
@@ -251,5 +369,78 @@ test('校方选退按钮必须精确匹配教学班，支持选项弹窗、取�
     await page.locator('dialog select').selectOption('必修');
     await page.getByText('取消').click();
     assert.deepEqual(await page.evaluate(()=>actions),['pick:class1']);
+  }finally{await browser.close();}
+});
+
+test('校方确认后仅将同域选退课请求升级到 HTTPS，保留参数并等待异步结果',async()=>{
+  const script=await readFile('android/app/src/main/res/raw/enrollment_target.js','utf8');
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage();
+    const url='https://bkjw.njust.edu.cn/njlgdx/xk/getXkInfo?mock';
+    await page.route('**/*',r=>r.request().url()===url?r.fulfill({contentType:'text/html',body:
+      '<table id="tbKxkc"><tr><td>CODE</td><td><button onclick="funXk(this,\'demo\')">选课</button></td></tr></table>'
+    }):r.abort());
+    await page.goto(url);
+    await page.evaluate(()=>{
+      window.calls=[];
+      window.$={post(url,data,callback,type){
+        calls.push([url,data,type]);window.receive=callback;return {fail(fn){window.reject=fn;}};
+      }};
+      window.originalConfirm=window.confirm;
+      window.funXk=()=>confirm('您是否确定选中该课程！')&&$.post('http://bkjw.njust.edu.cn:80/njlgdx/xk/processXk','test-body',d=>window.notice=d.msgContent,'json');
+    });
+    const run=()=>page.evaluate('('+script+')("demo","CODE",false,true,"^您是否确定选中该课程！$")');
+    assert.equal(await run(),'confirmed');
+    assert.equal(await page.evaluate(()=>window.confirm===window.originalConfirm),true);
+    assert.equal(await page.evaluate(()=>window.__classscheResult),'pending');
+    assert.deepEqual(await page.evaluate(()=>calls),[['https://bkjw.njust.edu.cn/njlgdx/xk/processXk','test-body','json']]);
+    assert.notEqual(await run(),'opened');
+    await page.evaluate(()=>window.receive({xkFlag:false,msgContent:'时间冲突'}));
+    assert.deepEqual(await page.evaluate(()=>[window.__classscheResult,window.notice,calls.length]),['rejected','时间冲突',1]);
+    await page.evaluate(()=>window.reject({status:503},'error'));
+    assert.equal(await page.evaluate(()=>window.__classscheResult),'http-503');
+    await page.evaluate(()=>$.post('https://other.invalid/njlgdx/xk/processXk','other'));
+    assert.equal(await page.evaluate(()=>calls[1][0]),'https://other.invalid/njlgdx/xk/processXk');
+  }finally{await browser.close();}
+});
+
+test('自动换课在点击前复核余量、已选列表和目标按钮，只触发一次',async()=>{
+  const target=await readFile('android/app/src/main/res/raw/enrollment_target.js','utf8');
+  const auto=await readFile('android/app/src/main/res/raw/enrollment_auto.js','utf8');
+  const browser=await chromium.launch({headless:true});
+  try{
+    const page=await browser.newPage({offline:true});
+    await page.setContent('<table id="tbKxkc"><tr><td>NEXT</td><td><button onclick="funXk(this,\'new\')">选课</button></td></tr></table>'+
+      '<table id="tbYxkc"><tr><td>OLD</td><td><button onclick="funTx(this,\'old\')">退课</button></td></tr></table>');
+    await page.evaluate(()=>{
+      window.actions=[];window.funTx=(_,id)=>actions.push('drop:'+id);window.funXk=(_,id)=>actions.push('pick:'+id);
+      window.xkkcData=[{11:'new',12:'NEXT',5:0}];window.yxkcData=[{0:'old',22:'OLD'}];
+    });
+    const args={id:'old',code:'OLD',drop:true,targetId:'new',targetCode:'NEXT',selected:[['old','OLD']]};
+    const run=opts=>page.evaluate('('+auto+')(('+target+'),'+JSON.stringify({...args,...opts})+')');
+    assert.equal(await run(),'full');
+    await page.evaluate(()=>xkkcData[0][5]=1);
+    assert.equal(await run({selected:[]}),'changed');
+    await page.locator('#tbKxkc button').evaluate(b=>b.disabled=true);
+    assert.equal(await run(),'unavailable');
+    assert.deepEqual(await page.evaluate(()=>actions),[]);
+    await page.locator('#tbKxkc button').evaluate(b=>b.disabled=false);
+    assert.equal(await run(),'opened');
+    assert.notEqual(await run(),'opened');
+    assert.deepEqual(await page.evaluate(()=>actions),['drop:old']);
+    const confirmScript=await readFile('android/app/src/main/res/raw/enrollment_confirm.js','utf8');
+    const confirmDrop=()=>page.evaluate('('+confirmScript+')("^确定退课吗？$")');
+    await page.evaluate(()=>{
+      const box=document.createElement('dialog');
+      box.innerHTML='<p>确定退课吗？</p><select><option>待选</option></select><button>确定</button><button>取消</button>';
+      box.querySelector('button').onclick=()=>actions.push('confirm');
+      document.body.append(box);box.showModal();
+    });
+    assert.equal(await confirmDrop(),'unknown');
+    await page.locator('dialog select').evaluate(el=>el.remove());
+    assert.equal(await confirmDrop(),'confirmed');
+    assert.equal(await confirmDrop(),'unknown');
+    assert.deepEqual(await page.evaluate(()=>actions),['drop:old','confirm']);
   }finally{await browser.close();}
 });

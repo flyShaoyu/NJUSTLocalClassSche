@@ -65,13 +65,13 @@ internal object SchoolMailPolling {
     try{schedule(c);if(minutes==0)c.getSystemService(NotificationManager::class.java).cancel(NOTICE)}
     catch(error:Exception){prefs(c).edit().putInt("minutes",previous).commit();runCatching{schedule(c)};throw error}
   }
-  fun schedule(c:Context){
+  @Synchronized fun schedule(c:Context){
     val scheduler=c.getSystemService(JobScheduler::class.java);scheduler.cancel(JOB)
     val minutes=interval(c);if(minutes==0||SchoolMailAccountStore(c).load()==null)return
     val result=scheduler.schedule(job(c,minutes))
     check(result==JobScheduler.RESULT_SUCCESS){"系统未能开启轮询，请稍后重试"}
   }
-  fun job(c:Context,minutes:Int):JobInfo{require(minutes in intervals&&minutes>0);return JobInfo.Builder(JOB,ComponentName(c,SchoolMailPollService::class.java)).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).setPeriodic(minutes*60000L).build()}
+  fun job(c:Context,minutes:Int):JobInfo{require(minutes in intervals&&minutes>0);return JobInfo.Builder(JOB,ComponentName(c,SchoolMailPollService::class.java)).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).setMinimumLatency(IntervalJitter.next(minutes*60000L)).build()}
   @Synchronized fun clearCheckpoint(c:Context){val p=prefs(c);check(p.edit().remove("account").remove("validity").remove("uid").remove("last_check").remove("last_result").remove("pending").remove("home_pending").putLong("badge_revision",p.getLong("badge_revision",0)+1).commit());c.getSystemService(NotificationManager::class.java).cancel(NOTICE)}
   @Synchronized fun observe(c:Context,account:SchoolMailAccount,page:SchoolMailPage,notify:Boolean){
     if(page.folder!="INBOX"||SchoolMailAccountStore(c).load()!=account)return
@@ -108,9 +108,18 @@ class SchoolMailPollService:JobService(){
           if(generation.get()==ticket&&SchoolMailPolling.interval(this)>0){SchoolMailPolling.observe(this,account,page,true);SchoolMailPolling.record(this,account,"收件检查成功") }
         }
       }catch(error:Exception){if(generation.get()==ticket)account?.let{SchoolMailPolling.record(this,it,SchoolMailErrors.describe(error))}}
-      finally{if(generation.get()==ticket)jobFinished(params,false)}
+      finally{
+        synchronized(SchoolMailPolling){
+          if(generation.get()==ticket){
+            jobFinished(params,false)
+            runCatching{SchoolMailPolling.schedule(this)}.onFailure{
+              AppDebugLog.append(this,"SCHOOL_MAIL_POLL","FAIL","无法安排下次邮件检查")
+            }
+          }
+        }
+      }
     };return true
   }
-  override fun onStopJob(params:JobParameters):Boolean{generation.incrementAndGet();return false}
+  override fun onStopJob(params:JobParameters):Boolean{generation.incrementAndGet();return true}
   override fun onDestroy(){generation.incrementAndGet();executor.shutdownNow();super.onDestroy()}
 }
