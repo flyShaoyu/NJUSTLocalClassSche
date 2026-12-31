@@ -226,7 +226,7 @@ object TimetableRenderer {
   private fun quoteForScript(value: String): String =
     JSONObject.quote(value)
 
-  private fun coursesFromJson(rawJson: String): List<TimetableCourse>? {
+  internal fun coursesFromJson(rawJson: String): List<TimetableCourse>? {
     return try {
       val array = JSONArray(rawJson)
       buildList(array.length()) {

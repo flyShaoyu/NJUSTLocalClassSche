@@ -6,7 +6,7 @@ Android 原生代码负责 WebView 登录、应用私有缓存、首页和业务
 
 - `MainActivity.kt`：界面和主要业务入口；处理统一认证 WebView、业务页捕获、原生首页、缓存及更新检查。
 - `UniversityEndpoints.kt`：统一认证、教务 SSO、课表、考试和成绩 URL。
-- `CourseEnrollmentFeature.kt`：本地课程分类目录可浏览，选课/抢课提交继续关闭。目录与深链可进入，`CampusToolsActivity` 注入成绩页同一分类缓存；搜索和筛选由 `src/enrollment-catalog-ui.ts` 本地执行。教务选课中心 URL 仅作元信息；选课业务桥接仍被拦截，没有网络选退课或余量轮询。
+- `CampusDataClient.kt` 读取批次、按需缓存详情，`EnrollmentEntry.kt` 解析可选和已选记录。`EnrollmentDialog.kt` 和 `res/raw/enrollment_target.js` 在独立教务窗口核对教学班，用户确认后调用校方按钮。`src/enrollment-catalog-ui.ts` 在本地筛选并保存教学班星标。`enrollment-preview` 复用 `TimetableRenderer` 展示已选时段，不写个人课表缓存或提醒。
 - `TeachingEvaluationParser.kt` / `TeachingEvaluationEngine.kt` / `TeachingEvaluationClient.kt` / `TeachingEvaluationJson.kt`：课程评教。Cookie 复用、GET 预览、逐题评级与可选评语、原生确认后串行 POST、校方状态核对和落盘防重复；批次脚本另需学校网页核对。测试使用模拟服务，不替真实账号提交。
 - `LoginCookiePolicy.kt`：保留原站点/大学父域 Cookie，过滤校方 `Domain=edu.cn` 无效 Cookie；`LoginCookieStore.kt` 将有效 Cookie 写回 WebView，失败只记录域名和 Cookie 名称。`HeadlessLoginClient.kt` 为认证锁等待和网络总流程设置时限。
 - `SecondaryPageToolbar.kt`：校园工具、内置浏览器和分类更新页共用现有设置页的紧凑顶栏尺寸。`CampusToolsActivity.kt` 使用固定本地 history URL 和页面完成握手启动前端；设备回归入口在 `app/src/androidTest/java/com/classsche/mobile/RuntimeChecks.kt`。

@@ -7,6 +7,62 @@ public class CampusParserCheck {
   static void check(boolean value, String message) { if (!value) throw new AssertionError(message); }
   static void rejected(Runnable action) { try { action.run(); throw new AssertionError("Malformed input accepted"); } catch (IllegalArgumentException | IllegalStateException expected) {} }
   public static void main(String[] args) throws Exception {
+    String batches="<table id='tbKxkc'><tr><th>学年学期 选课类别 选课阶段 选课开始时间 选课结束时间 操作</th></tr></table>";
+    var entry=EnrollmentEntry.INSTANCE;
+    check(entry.parse(Jsoup.parse(batches+"<script>var xkkcData = new Array(); init();</script>")).isEmpty(),"empty batch list");
+    var sample=entry.parse(Jsoup.parse(batches+"<script>var xkkcData = new Array(); xkkcData.push(['2026-2027-2','示例','测试','','开始','结束','a','b','c']);</script>"));
+    check(sample.size()==1&&sample.get(0).getLabel().equals("示例"),"batch labels");
+    String row="var tmpKc=Array(); tmpKc[0]='2026-2027-2'; tmpKc[1]='选修课'; tmpKc[2]='一选'; tmpKc[3]='必修课';\n"
+      +"tmpKc[4]='开始'; tmpKc[5]='结束'; tmpKc[6]='key1'; tmpKc[7]='key2'; tmpKc[8]='key3'; xkkcData[0]=tmpKc;";
+    var terms=entry.parse(Jsoup.parse(batches+"<script>"+row+"\n"+row.replace("必修课","辅修选课")
+      .replace("key1","a&b").replace("xkkcData[0]","xkkcData[1]")+"</script>"));
+    check(terms.size()==2&&terms.get(0).getLabel().equals("必修课")&&terms.get(1).getLabel().equals("辅修选课"),"specific batch labels");
+    check(terms.get(0).detailUrl().startsWith("https://bkjw.njust.edu.cn/njlgdx/xk/getXkInfo?")&&terms.get(1).detailUrl()==null,"fixed detail route");
+    rejected(()->entry.parse(Jsoup.parse(batches+"<script>"+row.replace("tmpKc[1]='选修课';","")+"</script>")));
+    String tables="<table id='tbKxkc'><tr><th>操作 课程名称 周次 时间 地点</th></tr></table>"
+      +"<table id='tbYxkc'><tr><th>课程名称</th></tr></table>";
+    String script="<script>tmpKc[1]='测试课程'; tmpKc[7]='甲'; tmpKc[8]='1-5'; tmpKc[9]='星期一(01-03小节)';"
+      +"tmpKc[10]='A'; tmpKc[12]='DEMO0001'; tmpKc[24]=2; xkkcData[0]=tmpKc;\n"
+      +"tmpKc[1]='示例'; tmpKc[5]='1-5<br />6-8'; tmpKc[6]='星期一(01-03小节)<br />星期四(06-07小节)';"
+      +"tmpKc[9]='B'; tmpKc[10]='乙'; tmpKc[22]='DEMO0002'; yxkcData[0]=tmpKc;</script>";
+    var detail=entry.courses(Jsoup.parse(tables+script));
+    var offered=detail.getAvailable().get(0);
+    check(offered.getCode().equals("DEMO0001")&&offered.getSequence().equals("2")&&offered.getTeacher().equals("甲"),"available record fields");
+    var meetings=detail.getSelected().get(0).getMeetings();
+    var orphan=detail.getSelected().get(0);
+    check(detail.counterpart(orphan)==null&&detail.section(orphan,true)==orphan,"preserve selected record without an available row");
+    var offline=entry.courses(Jsoup.parse(tables+script.replace("tmpKc[1]='示例'","tmpKc[0]='selected-id';tmpKc[1]='示例'")));
+    check(offline.section(offline.getSelected().get(0),true).getSchoolId().equals("selected-id"),"use selected id for a missing left row");
+    var dir=Files.createTempDirectory("enrollment-preview");
+    var cache=new EnrollmentPreviewCache(dir.toFile(),"test-account");
+    try{
+      String term="2026-2027-2", data="[\n{\"courseName\":\"测试\"}\n]";
+      check(cache.read("")==null,"empty cache");
+      cache.save(term,data);
+      var reopened=new EnrollmentPreviewCache(dir.toFile(),"test-account");
+      check(reopened.read("").getData().equals(data),"offline preview survives reopening");
+      cache.save(term,"[]");
+      cache.save(term,"");
+      cache.save(term,"["+" ".repeat(150000)+"]");
+      check(cache.read(term).getData().equals(data),"empty queries preserve the previous timetable");
+      check(cache.read("2025-2026-1")==null,"no cross-term preview");
+      check(new EnrollmentPreviewCache(dir.toFile(),"other").read("")==null,"no cross-account preview");
+      cache.save(term,data.replace("测试","新版"));
+      check(reopened.read(term).getData().contains("新版"),"fresh preview replaces prior data");
+    }finally{cache.clear();Files.delete(dir);}
+    var repeat=entry.courses(Jsoup.parse(tables+script.replace("DEMO0002","DEMO0001")));
+    check(repeat.repeated(repeat.getAvailable().get(0))&&repeat.counterpart(repeat.getSelected().get(0))==null,"same code but different section");
+    var same=entry.courses(Jsoup.parse(tables+script.replace("DEMO0002","DEMO0001").replace("示例","测试课程")
+      .replace("乙","甲").replace("='B'","='A'").replace("<br />6-8","").replace("<br />星期四(06-07小节)","")));
+    check(same.counterpart(same.getSelected().get(0))==same.getAvailable().get(0),"exact section found");
+    check(meetings.size()==2&&meetings.get(0).getWeeks().equals("1-5周")&&meetings.get(1).getWeeks().equals("6-8周"),"split meeting weeks");
+    var second=meetings.get(1);
+    check(second.getWeekday().equals("星期四")&&second.getPeriods().equals("6-7节")&&second.getClassroom().equals("B")
+      &&second.getCourseCode().equals("DEMO0002")&&second.getTeacher().equals("乙"),"selected record fields");
+    check(entry.courses(Jsoup.parse(tables+script.replace("06-07","06-18"))).getSelected().get(0).getMeetings().size()==1,"skip invalid time");
+    rejected(()->entry.courses(Jsoup.parse(script)));
+    rejected(()->entry.parse(Jsoup.parse(batches)));
+    rejected(()->entry.parse(Jsoup.parse("<input type=password>")));
     var version=ReleaseVersion.INSTANCE;
     check(version.extract("周三课表 v1.1.0-alpha.1").equals("1.1.0-alpha.1"),"Keep preview suffix");
     check(version.compare("1.1.0-alpha.2","1.1.0-alpha.10")<0,"Numeric alpha counter");

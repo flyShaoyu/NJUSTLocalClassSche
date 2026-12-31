@@ -34,7 +34,13 @@
 
 入口为首页“小工具 → 课程评教”；同一目录内有课程搜索和选课分类目录。目录页面 `toolbox` 允许 `CampusBridge.openTool('courses'|'evaluation'|'enrollment')`，以独立 Activity 打开，返回回到目录。桥接仍在各自本地页面校验，远程网页没有该接口。
 
-选课状态：`bootstrap.enrollment` / `enrollment.status` 返回本机 `{enabled:false,browseEnabled:true,submissionEnabled:false,state:catalog_only,title,message,entryUrl}`。`entryUrl` 只是教务选课中心的元信息；其他 `enrollment.*` 返回 `{ok:false,code:FEATURE_DISABLED,error}`，不执行 HTTP、选退课或后台抢课任务。`enrollment-catalog-ui.ts` 的本地 `buildEnrollmentCatalog/filterEnrollmentCatalog` 共用通识分类表、手机缓存及分类更正；名称/课程号搜索与分类筛选可组合，不依赖教务浏览页，课程号保留前导零，一课多类保留冲突。
+`bootstrap.enrollment` 和 `enrollment.status` 返回 `state: official_page`、`manualActions: true`。查询接口保持只读，`submissionEnabled: false` 表示没有直接提交接口。通识分类更正与成绩页共享。星标在本地目录按课程号保存，在线记录按学期及教学班保存。
+
+- `enrollment.batches` 只读获取选课入口，返回 `batches`，每项包含学期、具体类别、阶段、起止时间和 `canRead`。
+- `enrollment.courses({index})` 按批次下标读取 `available` 和 `selected`。原生端校验批次参数，固定请求 `getXkInfo`，不接受页面传入的 URL。两张表的字段顺序不同，`meetings` 仅包含能确认周次、星期和节次的时段。
+- `enrollment.preview({term})` 打开本机上一次成功解析的已选课表，空学期表示使用最近记录。没有可用时段时保留旧记录。预览不请求教务，也不写入个人课表。
+- 本地通识目录的星标按规范化后的完整课程名同步到通识批次。在线可单独取消某个教学班的同步星标，手动收藏的其他教学班不受影响。
+- `CampusBridge.reviewSection(index, drop, row, sectionKey)` 打开独立教务窗口。退课核对已选栏的校方按钮，可选栏没有对应班时突出提示无法重新选回的风险。用户确认后才触发对应按钮。关闭后用 `enrollment.courses` 的 `refresh: true` 重新核对，不重发操作。
 
 仅 Android 的本地 `evaluation` 工具页可以调用以下桥接动作，远程学校网页不暴露此桥接：
 

@@ -31,13 +31,21 @@ class CampusToolsActivity : AppCompatActivity() {
   }
   private lateinit var binding: ActivityCampusToolsBinding
   private val worker = Executors.newSingleThreadExecutor()
+  private val previewWorker = Executors.newSingleThreadExecutor()
+  private val previewCache by lazy { EnrollmentPreviewCache(noBackupFilesDir, CredentialStore.username(this)) }
   private val inFlight = mutableSetOf<String>()
   private var localDocumentReady = false
   private var openingTool = false
+  private var schoolDialog: EnrollmentDialog? = null
+  private var preparingAction = false
   private val evaluation by lazy { TeachingEvaluationClient.create(this) }
   @Volatile private var evaluationPlan: TeachingEvaluationEngine.Plan? = null
   private val page by lazy { intent.getStringExtra(EXTRA_PAGE).orEmpty() }
-  private val client by lazy { CampusDataClient(logger = { scope, state, message -> AppDebugLog.append(this, scope, state, message) }) }
+  private val timetableOnly get() = page == "teacher" || page == CourseEnrollmentFeature.PREVIEW
+  private val client by lazy {
+    CampusDataClient(logger = { scope, state, message -> AppDebugLog.append(this, scope, state, message) },
+      previewCache = if (page == CourseEnrollmentFeature.PAGE) previewCache else null)
+  }
 
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -53,11 +61,25 @@ class CampusToolsActivity : AppCompatActivity() {
       "evaluation" -> "课程评教"
       "toolbox" -> "小工具"
       CourseEnrollmentFeature.PAGE -> CourseEnrollmentFeature.TITLE
+      CourseEnrollmentFeature.PREVIEW -> "已选课表预览"
       "teacher" -> intent.getStringExtra("teacher_name").orEmpty() + " · 教师课表"
       else -> "校园工具"
     }
     binding.toolbar.title = title
-    if (page == "teacher") binding.toolbar.subtitle = intent.getStringExtra("semester")
+    if (timetableOnly) binding.toolbar.subtitle = intent.getStringExtra("semester")
+    if (page == CourseEnrollmentFeature.PREVIEW) {
+      val updated = intent.getLongExtra("updated", 0L)
+      if (updated > 0) binding.toolbar.subtitle = "${binding.toolbar.subtitle} · ${android.text.format.DateFormat.format("MM-dd HH:mm", updated)} 更新"
+    }
+    if (page == CourseEnrollmentFeature.PAGE) {
+      binding.toolbar.menu.add("预览课表").apply {
+        setShowAsAction(android.view.MenuItem.SHOW_AS_ACTION_ALWAYS)
+        setOnMenuItemClickListener {
+          if (localPage()) binding.toolsWebView.evaluateJavascript("window.previewEnrollment && window.previewEnrollment()", null)
+          true
+        }
+      }
+    }
     SecondaryPageToolbar.bind(binding.root, binding.toolbar)
     binding.toolbar.setNavigationOnClickListener { goBack() }
     with(binding.toolsWebView.settings) {
@@ -73,7 +95,7 @@ class CampusToolsActivity : AppCompatActivity() {
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = true
       override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) { localDocumentReady = false }
       override fun onPageFinished(view: WebView, url: String) {
-        if (page != "teacher" && url == LOCAL && !isFinishing && !isDestroyed) {
+        if (!timetableOnly && url == LOCAL && !isFinishing && !isDestroyed) {
           localDocumentReady = true
           view.evaluateJavascript("window.CampusUI && window.CampusUI.start();", null)
         }
@@ -97,10 +119,22 @@ class CampusToolsActivity : AppCompatActivity() {
         return true
       }
     }
-    if (page == "teacher") loadTeacher() else {
+    if (page == CourseEnrollmentFeature.PREVIEW) {
+      val semester = intent.getStringExtra("semester").orEmpty()
+      worker.execute {
+        val courses = TimetableRenderer.coursesFromJson(intent.getStringExtra("preview").orEmpty())
+        val html = courses?.takeIf { it.isNotEmpty() }?.let { TimetableRenderer.toHtml(this, it, semester) }
+        runOnUiThread {
+          if (!isFinishing && !isDestroyed) {
+            if (html == null) message("未取得已选课程的时间安排")
+            else binding.toolsWebView.loadDataWithBaseURL(LOCAL + "preview/", html, "text/html", "utf-8", null)
+          }
+        }
+      }
+    } else if (page == "teacher") loadTeacher() else {
       binding.toolsWebView.addJavascriptInterface(Bridge(), "CampusBridge")
       val updated = ResourceUpdateStore.readText(this, "campus-tools.html")
-      val html = updated?.takeIf { it.contains("campus-typography-v9") && it.contains("native-start-v2") && (page!="evaluation" || it.contains("evaluation-submit-v1")) && (page!="toolbox" || it.contains("toolbox-network-login-v1")) && (page !in listOf("toolbox",CourseEnrollmentFeature.PAGE) || it.contains("enrollment-catalog-v1")) }
+      val html = updated?.takeIf { it.contains("campus-typography-v9") && it.contains("native-start-v2") && (page!="evaluation" || it.contains("evaluation-submit-v1")) && (page!="toolbox" || it.contains("toolbox-network-login-v1")) && (page!=CourseEnrollmentFeature.PAGE || it.contains("enrollment-catalog-v5")) }
         ?: runCatching { assets.open("campus-tools.html").bufferedReader().use { it.readText() } }.getOrNull()
       if (html.isNullOrBlank()) message("页面资源缺失，请重新安装完整安装包") else {
         val pageHtml=if(page==CourseEnrollmentFeature.PAGE)GeneralEducationCatalogStore.inject(this,html) else html
@@ -109,7 +143,7 @@ class CampusToolsActivity : AppCompatActivity() {
     }
   }
 
-  private fun localPage(): Boolean = !isFinishing && !isDestroyed && page != "teacher" && localDocumentReady && binding.toolsWebView.url == LOCAL
+  private fun localPage(): Boolean = !isFinishing && !isDestroyed && !timetableOnly && localDocumentReady && binding.toolsWebView.url == LOCAL
   private fun quote(value: String) = JSONObject.quote(value).replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
 
   private fun reply(id: String, packet: JSONObject) {
@@ -175,10 +209,43 @@ class CampusToolsActivity : AppCompatActivity() {
       }
       binding.toolbar.title = title
     }
+    @JavascriptInterface fun reviewSection(index: Int, drop: Boolean, row: Int, key: String) = runOnUiThread {
+      if (!localPage() || page != CourseEnrollmentFeature.PAGE || preparingAction || schoolDialog != null ||
+        inFlight.isNotEmpty() || key.length != 36) return@runOnUiThread
+      preparingAction = true
+      worker.execute {
+        val result = runCatching { client.schoolAction(index, drop, row, key) }
+        runOnUiThread ready@{
+          preparingAction = false
+          if (!localPage()) return@ready
+          runCatching {
+            val action = result.getOrThrow()
+            schoolDialog = EnrollmentDialog(this@CampusToolsActivity, action) { refresh ->
+              schoolDialog = null
+              if (refresh && !isChangingConfigurations && localPage()) binding.toolsWebView.evaluateJavascript(
+                "window.refreshEnrollment && window.refreshEnrollment($index,$drop," + quote(key) + ")", null)
+            }
+            schoolDialog?.show()
+          }.onFailure {
+            schoolDialog = null
+            android.widget.Toast.makeText(this@CampusToolsActivity, it.message ?: "无法打开教务页面", android.widget.Toast.LENGTH_LONG).show()
+          }
+        }
+      }
+    }
+
     @JavascriptInterface fun request(id: String, action: String, payload: String) {
       runOnUiThread {
         if (!localPage() || id.length > 40 || payload.length > 20000) return@runOnUiThread
-        if(action.startsWith("enrollment.")) {
+        if (preparingAction || schoolDialog != null) {
+          reply(id, JSONObject().put("ok",false).put("error","请先关闭教务操作窗口"))
+          return@runOnUiThread
+        }
+        if (page == CourseEnrollmentFeature.PAGE && action != "bootstrap" && !action.startsWith("enrollment.")) {
+          reply(id, CourseEnrollmentFeature.unavailable())
+          return@runOnUiThread
+        }
+        if(action.startsWith("enrollment.") && !(page==CourseEnrollmentFeature.PAGE && action in CourseEnrollmentFeature.readActions)) {
           val result=if(action=="enrollment.status")JSONObject().put("ok",true).put("data",CourseEnrollmentFeature.status()) else CourseEnrollmentFeature.unavailable()
           reply(id,result); return@runOnUiThread
         }
@@ -189,11 +256,28 @@ class CampusToolsActivity : AppCompatActivity() {
           reply(id, JSONObject().put("ok", false).put("error", "当前操作正在进行，请稍候"))
           return@runOnUiThread
         }
-        val dispatch: () -> Unit = { worker.execute {
+        // Opening an offline preview must not queue behind a slow batch request.
+        val executor = if (action == "enrollment.preview") previewWorker else worker
+        val dispatch: () -> Unit = { executor.execute {
           val packet = try {
             val input = JSONObject(payload)
             val data = when (action) {
               "bootstrap" -> bootstrap()
+              "enrollment.batches" -> client.enrollmentBatches()
+              "enrollment.courses" -> client.enrollmentCourses(input.getInt("index"), input.optBoolean("refresh"))
+              "enrollment.preview" -> {
+                val snapshot = previewCache.read(input.optString("term"))
+                  ?: error("暂无已选课表缓存，请先读取有上课时间的选课批次")
+                runOnUiThread {
+                  if (localPage() && !openingTool) {
+                    openingTool = true
+                    startActivityForResult(Intent(this@CampusToolsActivity, CampusToolsActivity::class.java)
+                      .putExtra(EXTRA_PAGE, CourseEnrollmentFeature.PREVIEW).putExtra("semester", snapshot.term)
+                      .putExtra("updated", snapshot.updated).putExtra("preview", snapshot.data), 721)
+                  }
+                }
+                JSONObject()
+              }
               "schedules.list" -> JSONObject().put("items", LocalScheduleStore.read(this@CampusToolsActivity))
               "schedules.save" -> {
                 val item = LocalScheduleStore.save(this@CampusToolsActivity, input)
@@ -251,6 +335,11 @@ class CampusToolsActivity : AppCompatActivity() {
               "courses" -> "课程搜索"
               "teachers" -> "教师搜索"
               "evaluation" -> "课程评教"
+              "enrollment" -> when (action) {
+                "enrollment.courses" -> "读取批次课程"
+                "enrollment.preview" -> "预览已选课表"
+                else -> "选课批次查询"
+              }
               else -> "加载页面"
             }
             val detail = "$step：${FailureDetails.describe(error)}"
@@ -359,7 +448,7 @@ class CampusToolsActivity : AppCompatActivity() {
         .setNegativeButton("继续等待",null).setPositiveButton("停止后续") { _,_->evaluation.cancel() }.show()
       return
     }
-    if (page == "teacher") { finish(); return }
+    if (timetableOnly) { finish(); return }
     binding.toolsWebView.evaluateJavascript("window.CampusUI ? window.CampusUI.back() : false") { handled -> if (handled != "true") finish() }
   }
   @Deprecated("Deprecated in Java") override fun onBackPressed() = goBack()
@@ -374,6 +463,8 @@ class CampusToolsActivity : AppCompatActivity() {
   }
   override fun onDestroy() {
     if(page=="evaluation")evaluation.cancel()
+    schoolDialog?.dismiss()
+    previewWorker.shutdownNow()
     worker.shutdownNow()
     binding.toolsWebView.removeJavascriptInterface("CampusBridge")
     binding.toolsWebView.stopLoading()

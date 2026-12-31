@@ -16,7 +16,11 @@ import java.net.URLEncoder
 internal class CampusLoginRequired(message: String) : IllegalStateException(message)
 
 /** School queries only. Password submission, enrollment, renewal and reservations are not exposed. */
-internal class CampusDataClient(private val logger: (String, String, String) -> Unit, private val cookies: LoginCookieStore = WebViewLoginCookieStore) {
+internal class CampusDataClient(
+  private val logger: (String, String, String) -> Unit,
+  private val cookies: LoginCookieStore = WebViewLoginCookieStore,
+  private val previewCache: EnrollmentPreviewCache? = null
+) {
   companion object {
     const val LIBRARY = "http://202.119.83.14:8080/uopac/"
     private const val UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
@@ -25,6 +29,100 @@ internal class CampusDataClient(private val logger: (String, String, String) -> 
   private val publicHttp = CampusHttp(MemoryCookies(), logger)
   private var lastTeachingCheck = 0L
   private var teacherOptions = emptyList<Pair<String, String>>()
+
+  // Batch identifiers stay native. The WebView can only choose an index returned by this screen.
+  private var batches = emptyList<EnrollmentEntry.Batch>()
+  private val enrollmentDetails = mutableMapOf<Int, EnrollmentEntry.Courses>()
+
+  fun enrollmentBatches(): JSONObject {
+    val document = enrollmentPage(UniversityEndpoints.COURSE_ENROLLMENT, UniversityEndpoints.ORIGIN + "/njlgdx/framework/main.jsp")
+    batches = EnrollmentEntry.parse(document)
+    enrollmentDetails.clear()
+    return JSONObject().put("batches", JSONArray().apply {
+      batches.forEach { batch ->
+        put(JSONObject().put("term", batch.term).put("label", batch.label).put("phase", batch.phase)
+          .put("start", batch.start).put("end", batch.end).put("canRead", batch.detailUrl() != null))
+      }
+    })
+  }
+
+  private fun sectionKey(term: String, item: EnrollmentEntry.Offering): String {
+    val section = item.schoolId.ifBlank {
+      listOf(item.sequence, item.teacher, item.weeks, item.times, item.rooms, item.group).joinToString("\u0000")
+    }
+    val key = listOf(term, item.code, section).joinToString("\u0000")
+    return java.util.UUID.nameUUIDFromBytes(key.toByteArray()).toString()
+  }
+
+  fun enrollmentCourses(index: Int, refresh: Boolean): JSONObject {
+    val batch = batches.getOrNull(index) ?: error("请选择已读取的选课批次")
+    if (refresh) enrollmentDetails.clear()
+    val courses = enrollmentDetails.getOrPut(index) {
+      val url = batch.detailUrl() ?: error("校方未提供可读取的批次详情")
+      EnrollmentEntry.courses(enrollmentPage(url, UniversityEndpoints.COURSE_ENROLLMENT)).also { fresh ->
+        val meetings = fresh.selected.flatMap { it.meetings }
+        if (meetings.isNotEmpty()) {
+          runCatching { previewCache?.save(batch.term, TimetableRenderer.toJson(meetings)) }
+            .onFailure { logger("ENROLLMENT", "FAIL", "已选课表预览缓存写入失败") }
+        }
+      }
+    }
+    fun items(list: List<EnrollmentEntry.Offering>, selected: Boolean) = JSONArray().apply {
+      list.forEach { item ->
+        val section = courses.section(item, selected)
+        put(JSONObject().put("courseName", item.name).put("courseCode", item.code)
+          .put("sectionKey",sectionKey(batch.term, section))
+          .put("repeated", !selected && courses.repeated(item))
+          .put("canAct", section.schoolId.matches(Regex("[a-zA-Z0-9_-]{1,100}")))
+          .put("teacher", item.teacher).put("group", item.group)
+          .put("kind", item.kind).put("credits", item.credits).put("weeks", item.weeks)
+          .put("times", item.times).put("rooms", item.rooms)
+          .put("meetings", JSONArray(TimetableRenderer.toJson(item.meetings))))
+      }
+    }
+    return JSONObject().put("available", items(courses.available,false)).put("selected", items(courses.selected,true))
+  }
+
+  data class SchoolAction(val url: String, val item: EnrollmentEntry.Offering, val drop: Boolean)
+
+  fun schoolAction(index: Int, drop: Boolean, row: Int, key: String): SchoolAction {
+    val batch = batches.getOrNull(index) ?: error("请重新读取批次")
+    val courses = enrollmentDetails[index] ?: error("请重新读取课程")
+    val item = (if (drop) courses.selected else courses.available).getOrNull(row) ?: error("课程记录已变化")
+    val section = courses.section(item, drop)
+    check(sectionKey(batch.term, section) == key && section.schoolId.matches(Regex("[a-zA-Z0-9_-]{1,100}"))) {
+      "教学班信息不一致，请刷新"
+    }
+    return SchoolAction(batch.detailUrl() ?: error("批次详情不可用"), section, drop)
+  }
+
+  private fun enrollmentPage(url: String, referer: String): Document {
+    val cookie = cookies.read(url)
+    if (cookie.isBlank()) throw CampusLoginRequired("请先登录教务系统")
+    val connection = URL(url).openConnection() as HttpURLConnection
+    val started = System.nanoTime()
+    try {
+      connection.instanceFollowRedirects = false
+      connection.useCaches = false
+      connection.connectTimeout = UniversityEndpoints.CONNECT_TIMEOUT_MS
+      connection.readTimeout = UniversityEndpoints.READ_TIMEOUT_MS
+      connection.requestMethod = "GET"
+      connection.setRequestProperty("Cookie", cookie)
+      connection.setRequestProperty("User-Agent", UA)
+      connection.setRequestProperty("Referer", referer)
+      val code = connection.responseCode
+      if (code == 401 || code in 300..399) throw CampusLoginRequired("选课页面 HTTP $code，请确认登录状态及开放时间")
+      check(code == 200) { "选课页面 HTTP $code" }
+      cookies.receive(url, connection.headerFields.filterKeys { it != null })
+      val doc = connection.inputStream.use { Jsoup.parse(it, null, url) }
+      if (doc.selectFirst("input[type=password]") != null) throw CampusLoginRequired("教务登录已失效")
+      return doc
+    } catch (error: java.net.SocketTimeoutException) {
+      throw FailureDetails.requestTimeout(connection, started, error)
+    } finally {
+      connection.disconnect()
+    }
+  }
 
   private fun ensureTeaching() {
     if (lastTeachingCheck != 0L && System.nanoTime() - lastTeachingCheck < 30_000_000_000L) return
